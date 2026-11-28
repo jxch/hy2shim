@@ -1,0 +1,13 @@
+{
+  "mode": "client",
+  "psk": "",
+  "listen": "127.0.0.1:30000",
+  "up_relay": "ip:port",
+  "up_ports": "30000-30999",
+  "down_peer": "ip:port",
+  "down_ports": "31000-31999",
+  "hop_interval_s": 30,
+  "punch_interval_ms": 5000,
+  "idle_timeout_s": 180,
+  "dead_timeout_s": 20
+}
