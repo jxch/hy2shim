@@ -1,0 +1,88 @@
+package client
+
+import (
+	"fmt"
+	"log"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"hy2shim/internal/fec"
+	"hy2shim/internal/proto"
+)
+
+type session struct {
+	sid      proto.SID
+	src      *net.UDPAddr
+	up       atomic.Pointer[net.UDPConn]
+	down     atomic.Pointer[net.UDPConn]
+	cand     atomic.Pointer[net.UDPConn]
+	candAt   atomic.Int64
+	lastAct  atomic.Int64
+	lastPong atomic.Int64
+	rtt      atomic.Int64
+	ready    atomic.Bool
+	closed   atomic.Bool
+	tsMu     sync.Mutex
+	lastTs   uint64
+	pmu      sync.Mutex
+	pending  [][]byte
+	upPkts   atomic.Uint64
+	downPkts atomic.Uint64
+	hops     atomic.Uint64
+	upEnc    *fec.Encoder
+	downDec  *fec.Decoder
+}
+
+func (s *session) nextTs() uint64 {
+	s.tsMu.Lock()
+	defer s.tsMu.Unlock()
+	t := uint64(time.Now().UnixNano())
+	if t <= s.lastTs {
+		t = s.lastTs + 1
+	}
+	s.lastTs = t
+	return t
+}
+
+// close 调用方需持有 client.mu
+func (s *session) close() {
+	s.closed.Store(true)
+	for _, p := range []*atomic.Pointer[net.UDPConn]{&s.up, &s.down, &s.cand} {
+		if c := p.Swap(nil); c != nil {
+			c.Close()
+		}
+	}
+	if s.upEnc != nil {
+		s.upEnc.Close()
+	}
+	if s.downDec != nil {
+		s.downDec.Close()
+	}
+}
+
+func (s *session) logStats() {
+	var b strings.Builder
+	var st fec.Stats
+	fmt.Fprintf(&b, "session %x: up=%d", s.sid, s.upPkts.Load())
+	if s.upEnc != nil {
+		fmt.Fprintf(&b, " up_par=%d", s.upEnc.ParityPkts())
+	}
+	fmt.Fprintf(&b, " down=%d", s.downPkts.Load())
+	if s.downDec != nil {
+		st = s.downDec.Stats()
+		fmt.Fprintf(&b, " down_rec=%d down_lost=%d", st.Recovered, st.Skipped)
+	}
+	fmt.Fprintf(&b, " hops=%d rtt=%v", s.hops.Load(), time.Duration(s.rtt.Load()))
+	if s.downDec != nil {
+		fmt.Fprintf(&b, " down_rx=%d down_loss=%.1f%%", st.Rx, s.downDec.Loss()*100)
+	}
+	if s.upEnc != nil {
+		if info := s.upEnc.AdaptInfo(); info != "" {
+			fmt.Fprintf(&b, " up_fec=%s", info)
+		}
+	}
+	log.Print(b.String())
+}
