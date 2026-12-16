@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"hy2shim/internal/config"
 	"hy2shim/internal/proto"
@@ -99,5 +100,55 @@ func TestNeedParity(t *testing.T) {
 			}
 			prev = c
 		}
+	}
+}
+
+func TestLossEstRestart(t *testing.T) {
+	var e lossEst
+	for i := uint32(0); i < 500; i++ {
+		if i%5 != 0 {
+			e.onData(i)
+		}
+	}
+	f1 := e.report(0)
+	e.restart()
+	if f := e.report(0); f.LossPm != proto.LossNone || f.Seq != f1.Seq+1 {
+		t.Fatalf("after restart: loss=%d seq=%d", f.LossPm, f.Seq)
+	}
+	e.onData(1000)
+	e.onData(400) // 旧路径迟到包，不应计入
+	for i := uint32(1001); i < 1200; i++ {
+		e.onData(i)
+	}
+	if f := e.report(0); f.LossPm != 0 {
+		t.Fatalf("new path loss %d‰, want 0", f.LossPm)
+	}
+}
+
+func TestAdapterSwitchPath(t *testing.T) {
+	a := newAdapter(10, 1, 8, 0.002)
+	a.onFeedback(proto.Feedback{Seq: 1, LossPm: proto.LossNone, ResidPm: proto.ResidNone})
+	if c := a.parity(10); c != 8 {
+		t.Fatalf("LossNone: %d, want 8", c)
+	}
+	a.onFeedback(proto.Feedback{Seq: 2, LossPm: 150, ResidPm: proto.ResidNone})
+	relay := a.parity(10)
+
+	a.switchPath(1)
+	if c := a.parity(10); c != 8 {
+		t.Fatalf("new path: %d, want 8", c)
+	}
+	a.onFeedback(proto.Feedback{Seq: 3, LossPm: 0, ResidPm: proto.ResidNone})
+	if c := a.parity(10); c != 8 {
+		t.Fatalf("muted feedback applied: %d", c)
+	}
+	a.muteUntil = time.Time{}
+	a.onFeedback(proto.Feedback{Seq: 4, LossPm: 0, ResidPm: proto.ResidNone})
+	if direct := a.parity(10); direct >= relay {
+		t.Fatalf("direct %d should < relay %d", direct, relay)
+	}
+	a.switchPath(0)
+	if c := a.parity(10); c != relay {
+		t.Fatalf("restore relay: %d, want %d", c, relay)
 	}
 }

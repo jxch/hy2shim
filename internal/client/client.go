@@ -1,4 +1,4 @@
-// Package client 客户端：本地监听 → 上行经中转 → 下行直连。
+// Package client 客户端：本地监听 → 上行经中转（或自动切直连）→ 下行直连。
 package client
 
 import (
@@ -59,9 +59,9 @@ func Run(cfg *config.Config) error {
 		return err
 	}
 	netutil.Tune(c.ln)
-	log.Printf("client: listen=%s up=%s:%d-%d down=%s:%d-%d hop=%ds fec_up=%v fec_down=%v",
+	log.Printf("client: listen=%s up=%s:%d-%d down=%s:%d-%d hop=%ds fec_up=%v fec_down=%v direct_up=%v",
 		cfg.Listen, c.upIP, c.upPorts.Lo, c.upPorts.Hi, c.downIP, c.downPorts.Lo, c.downPorts.Hi,
-		cfg.HopIntervalS, cfg.FecUp, cfg.FecDown)
+		cfg.HopIntervalS, cfg.FecUp, cfg.FecDown, cfg.DirectUp.Enable)
 	go c.janitor()
 	go c.feedbackLoop()
 
@@ -116,7 +116,7 @@ func (c *client) get(src *net.UDPAddr) *session {
 	var err error
 	if c.cfg.FecUp.On() {
 		s.upEnc, err = fec.NewEncoder(&c.cfg.FecUp, s.sid[:], func(b []byte) {
-			if u := s.up.Load(); u != nil {
+			if u := s.upConn(); u != nil {
 				_, _ = u.Write(b)
 			}
 		})
@@ -136,6 +136,9 @@ func (c *client) get(src *net.UDPAddr) *session {
 			return nil
 		}
 	}
+	if c.cfg.DirectUp.Enable {
+		s.mon = newPathMon(&c.cfg.DirectUp)
+	}
 	up, err := c.dialUp()
 	if err != nil {
 		log.Printf("dial up: %v", err)
@@ -151,6 +154,9 @@ func (c *client) get(src *net.UDPAddr) *session {
 	c.sessions[k] = s
 	go c.punchLoop(s)
 	go c.hopLoop(s)
+	if s.mon != nil {
+		go c.probeLoop(s)
+	}
 	log.Printf("session %x: new, local=%s", s.sid, src)
 	return s
 }
@@ -202,6 +208,41 @@ func (c *client) punchLoop(s *session) {
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
+}
+
+// probeLoop 两条上行路径各发一个探测，然后判定是否换路
+func (c *client) probeLoop(s *session) {
+	t := time.NewTicker(time.Duration(c.cfg.DirectUp.ProbeMs) * time.Millisecond)
+	defer t.Stop()
+	for range t.C {
+		if s.closed.Load() {
+			return
+		}
+		if !s.ready.Load() {
+			continue
+		}
+		if d := s.down.Load(); d != nil {
+			ts := s.nextTs()
+			s.mon.sent(pathDirect, ts)
+			_, _ = d.Write(proto.BuildCtrl(c.key, proto.LabelProbeD, s.sid, ts))
+		}
+		if u := s.up.Load(); u != nil {
+			ts := s.nextTs()
+			s.mon.sent(pathRelay, ts)
+			_, _ = u.Write(proto.BuildCtrl(c.key, proto.LabelProbeR, s.sid, ts))
+		}
+		if p, why, ok := s.mon.eval(time.Now().UnixNano()); ok {
+			c.setPath(s, p, why)
+		}
+	}
+}
+
+func (c *client) setPath(s *session, p pathID, why string) {
+	if s.upEnc != nil {
+		s.upEnc.SwitchPath(int(p))
+	}
+	s.direct.Store(p == pathDirect)
+	log.Printf("session %x: up path -> %s: %s", s.sid, p, why)
 }
 
 func (c *client) hopLoop(s *session) {
@@ -275,16 +316,31 @@ func (c *client) downLoop(s *session, d *net.UDPConn) {
 	}
 }
 
-// handleCtrl 识别 pong 和上行反馈；不是控制包返回 false
+// handleCtrl 识别 pong / 探测回应 / 上行反馈；不是控制包返回 false
 func (c *client) handleCtrl(s *session, d *net.UDPConn, p []byte) bool {
-	if sid, ts, ok := proto.ParseCtrl(c.key, proto.LabelPong, p); ok && sid == s.sid {
-		now := time.Now().UnixNano()
-		s.lastPong.Store(now)
-		s.rtt.Store(now - int64(ts))
-		if s.cand.Load() == d {
-			c.promote(s, d)
+	sid, ts, idx := proto.MatchCtrl(c.key, p, proto.LabelPong, proto.LabelAckD, proto.LabelAckR)
+	if idx >= 0 {
+		if sid != s.sid {
+			return true
 		}
-		c.markReady(s)
+		now := time.Now().UnixNano()
+		switch idx {
+		case 0:
+			s.lastPong.Store(now)
+			s.rtt.Store(now - int64(ts))
+			if s.cand.Load() == d {
+				c.promote(s, d)
+			}
+			c.markReady(s)
+		case 1:
+			if s.mon != nil {
+				s.mon.ack(pathDirect, ts, now)
+			}
+		case 2:
+			if s.mon != nil {
+				s.mon.ack(pathRelay, ts, now)
+			}
+		}
 		return true
 	}
 	if sid, fb, ok := proto.ParseFeedback(c.key, proto.LabelFbUp, p); ok && sid == s.sid {
@@ -351,7 +407,7 @@ func (c *client) writeUp(s *session, p []byte) {
 		s.upEnc.Write(p[proto.SidLen:])
 		return
 	}
-	if u := s.up.Load(); u != nil {
+	if u := s.upConn(); u != nil {
 		_, _ = u.Write(p)
 	}
 }

@@ -12,6 +12,7 @@ const (
 	FbMax  = FbMin + CtrlMaxPad     // 65
 
 	ResidNone uint16 = 0xFFFF // 本次没有残余丢包样本
+	LossNone  uint16 = 0xFFFF // 接收端样本还不够（刚建会话 / 刚换路）
 )
 
 // Feedback 接收端回报给发送端的统计

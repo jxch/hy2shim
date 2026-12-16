@@ -1,4 +1,4 @@
-// Package proto 定义线上包格式：控制包（punch/pong）与 FEC 反馈包。
+// Package proto 定义线上包格式：控制包（punch/pong/probe/ack）与 FEC 反馈包。
 package proto
 
 import (
@@ -20,8 +20,12 @@ const (
 var (
 	LabelPunch  = []byte("hy2shim/punch/v1")
 	LabelPong   = []byte("hy2shim/pong/v1")
-	LabelFbDown = []byte("hy2shim/fb-down/v1") // client→server：下行接收情况
-	LabelFbUp   = []byte("hy2shim/fb-up/v1")   // server→client：上行接收情况
+	LabelFbDown = []byte("hy2shim/fb-down/v1")      // client→server：下行接收情况
+	LabelFbUp   = []byte("hy2shim/fb-up/v1")        // server→client：上行接收情况
+	LabelProbeD = []byte("hy2shim/probe-direct/v1") // client→server downConn：直连上行探测
+	LabelProbeR = []byte("hy2shim/probe-relay/v1")  // client→中转→server upConn：中转上行探测
+	LabelAckD   = []byte("hy2shim/ack-direct/v1")   // server→client：回应 ProbeD
+	LabelAckR   = []byte("hy2shim/ack-relay/v1")    // server→client：回应 ProbeR
 )
 
 type SID [SidLen]byte
@@ -51,13 +55,23 @@ func BuildCtrl(key, label []byte, sid SID, ts uint64) []byte {
 	return b
 }
 
-func ParseCtrl(key, label, b []byte) (sid SID, ts uint64, ok bool) {
+func ParseCtrl(key, label, b []byte) (SID, uint64, bool) {
+	sid, ts, idx := MatchCtrl(key, b, label)
+	return sid, ts, idx == 0
+}
+
+// MatchCtrl 依次尝试多个 label，返回匹配到的下标；-1 = 都不是
+func MatchCtrl(key, b []byte, labels ...[]byte) (sid SID, ts uint64, idx int) {
+	idx = -1
 	if len(b) < CtrlMin || len(b) > CtrlMax {
 		return
 	}
-	if !hmac.Equal(calcMAC(key, label, b[:SidLen+8]), b[SidLen+8:CtrlMin]) {
-		return
+	mac := b[SidLen+8 : CtrlMin]
+	for i, l := range labels {
+		if hmac.Equal(calcMAC(key, l, b[:SidLen+8]), mac) {
+			copy(sid[:], b[:SidLen])
+			return sid, binary.BigEndian.Uint64(b[SidLen : SidLen+8]), i
+		}
 	}
-	copy(sid[:], b[:SidLen])
-	return sid, binary.BigEndian.Uint64(b[SidLen : SidLen+8]), true
+	return
 }

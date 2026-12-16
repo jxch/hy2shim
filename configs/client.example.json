@@ -10,6 +10,15 @@
   "punch_interval_ms": 5000,
   "idle_timeout_s": 180,
   "dead_timeout_s": 20,
+  "direct_up": {
+    "enable": true,
+    "probe_ms": 500,
+    "window_s": 20,
+    "margin_ms": 15,
+    "loss_slack": 0.03,
+    "up_hold_s": 30,
+    "down_hold_s": 3
+  },
   "fec_up":   { "data": 20, "parity": 4, "adaptive": true, "min_parity": 1, "target": 0.002, "flush_ms": 5, "hold_ms": 30 },
   "fec_down": { "data": 10, "parity": 8, "adaptive": true, "min_parity": 1, "target": 0.002, "flush_ms": 5, "hold_ms": 40 }
 }

@@ -83,15 +83,16 @@ type Config struct {
 	Mode string `json:"mode"`
 	PSK  string `json:"psk"`
 	// client
-	Listen          string `json:"listen"`
-	UpRelay         string `json:"up_relay"`
-	UpPorts         string `json:"up_ports"`
-	DownPeer        string `json:"down_peer"`
-	DownPorts       string `json:"down_ports"`
-	HopIntervalS    int    `json:"hop_interval_s"`
-	PunchIntervalMs int    `json:"punch_interval_ms"`
-	IdleTimeoutS    int    `json:"idle_timeout_s"`
-	DeadTimeoutS    int    `json:"dead_timeout_s"`
+	Listen          string   `json:"listen"`
+	UpRelay         string   `json:"up_relay"`
+	UpPorts         string   `json:"up_ports"`
+	DownPeer        string   `json:"down_peer"`
+	DownPorts       string   `json:"down_ports"`
+	HopIntervalS    int      `json:"hop_interval_s"`
+	PunchIntervalMs int      `json:"punch_interval_ms"`
+	IdleTimeoutS    int      `json:"idle_timeout_s"`
+	DeadTimeoutS    int      `json:"dead_timeout_s"`
+	DirectUp        DirectUp `json:"direct_up"`
 	// server
 	UpListen        string `json:"up_listen"`
 	DownListen      string `json:"down_listen"`
@@ -125,6 +126,7 @@ func (c *Config) setDefaults() {
 	}
 	c.FecUp.setDefaults()
 	c.FecDown.setDefaults()
+	c.DirectUp.setDefaults()
 }
 
 // Load 读取、补默认值并校验配置
@@ -150,5 +152,62 @@ func Load(path string) (*Config, error) {
 	if err := c.FecDown.check("fec_down"); err != nil {
 		return nil, err
 	}
+	if err := c.DirectUp.check(); err != nil {
+		return nil, err
+	}
 	return &c, nil
+}
+
+// DirectUp 客户端：探测直连上行质量，直连明显更好时上行改走直连（下行一直直连）
+type DirectUp struct {
+	Enable    bool    `json:"enable"`
+	ProbeMs   int     `json:"probe_ms"`    // 两条路径各自的探测间隔，默认 500
+	WindowS   int     `json:"window_s"`    // 统计窗口，默认 20
+	MarginMs  int     `json:"margin_ms"`   // 直连 RTT 至少比中转低多少才切过去，默认 15
+	LossSlack float64 `json:"loss_slack"`  // 直连探测丢包最多比中转高多少，默认 0.03
+	UpHoldS   int     `json:"up_hold_s"`   // 持续达标多久才切直连，默认 30
+	DownHoldS int     `json:"down_hold_s"` // 持续不达标多久切回中转，默认 3
+}
+
+func (d *DirectUp) setDefaults() {
+	if !d.Enable {
+		return
+	}
+	if d.ProbeMs == 0 {
+		d.ProbeMs = 500
+	}
+	if d.WindowS == 0 {
+		d.WindowS = 20
+	}
+	if d.MarginMs == 0 {
+		d.MarginMs = 15
+	}
+	if d.LossSlack == 0 {
+		d.LossSlack = 0.03
+	}
+	if d.UpHoldS == 0 {
+		d.UpHoldS = 30
+	}
+	if d.DownHoldS == 0 {
+		d.DownHoldS = 3
+	}
+}
+
+func (d *DirectUp) check() error {
+	if !d.Enable {
+		return nil
+	}
+	if d.ProbeMs < 100 || d.ProbeMs > 5000 {
+		return errors.New("direct_up: probe_ms must be 100..5000")
+	}
+	if d.WindowS*1000 < 10*d.ProbeMs {
+		return errors.New("direct_up: window_s too short (need >= 10 probes)")
+	}
+	if d.DownHoldS*1000 < 2*d.ProbeMs {
+		return errors.New("direct_up: down_hold_s too short (need >= 2 probes)")
+	}
+	if d.LossSlack < 0 || d.LossSlack > 0.5 || d.MarginMs < 0 || d.UpHoldS < 0 {
+		return errors.New("direct_up: bad loss_slack/margin_ms/up_hold_s")
+	}
+	return nil
 }

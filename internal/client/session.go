@@ -25,6 +25,7 @@ type session struct {
 	rtt      atomic.Int64
 	ready    atomic.Bool
 	closed   atomic.Bool
+	direct   atomic.Bool // 上行当前走直连
 	tsMu     sync.Mutex
 	lastTs   uint64
 	pmu      sync.Mutex
@@ -34,6 +35,7 @@ type session struct {
 	hops     atomic.Uint64
 	upEnc    *fec.Encoder
 	downDec  *fec.Decoder
+	mon      *pathMon // nil = 未开启 direct_up
 }
 
 func (s *session) nextTs() uint64 {
@@ -45,6 +47,16 @@ func (s *session) nextTs() uint64 {
 	}
 	s.lastTs = t
 	return t
+}
+
+// upConn 上行数据用的 socket：直连时走 down socket（与下行同一五元组），否则走中转
+func (s *session) upConn() *net.UDPConn {
+	if s.direct.Load() {
+		if d := s.down.Load(); d != nil {
+			return d
+		}
+	}
+	return s.up.Load()
 }
 
 // close 调用方需持有 client.mu
@@ -83,6 +95,9 @@ func (s *session) logStats() {
 		if info := s.upEnc.AdaptInfo(); info != "" {
 			fmt.Fprintf(&b, " up_fec=%s", info)
 		}
+	}
+	if s.mon != nil {
+		b.WriteString(" " + s.mon.info())
 	}
 	log.Print(b.String())
 }

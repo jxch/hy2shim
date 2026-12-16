@@ -201,7 +201,7 @@ func (d *Decoder) tryRecover(start uint32, g *group) {
 			}
 			g.seen |= 1 << uint(i)
 			d.recovered.Add(1)
-			d.est.onRecovered()
+			d.est.onRecovered(start + uint32(i))
 			d.deliver(start+uint32(i), b[2:2+l])
 		}
 	}
@@ -315,4 +315,11 @@ func (d *Decoder) onTimer() {
 		return
 	}
 	d.skip()
+}
+
+// RestartLoss 上行换路：丢掉旧路径的丢包统计
+func (d *Decoder) RestartLoss() {
+	d.mu.Lock()
+	d.est.restart()
+	d.mu.Unlock()
 }

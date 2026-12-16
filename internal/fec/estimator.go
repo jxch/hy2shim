@@ -8,15 +8,16 @@ import (
 )
 
 const (
-	estMinWin   = 100 // 原始丢包：每窗口至少多少样本才更新
-	estResidWin = 500 // 残余丢包：每窗口至少多少样本
-	estMaxGap   = 256 // 一次跳号最多计入多少丢失，避免一次断流把估计顶满
+	estMinWin   = 100     // 原始丢包：每窗口至少多少样本才更新
+	estResidWin = 500     // 残余丢包：每窗口至少多少样本
+	estMaxGap   = 256     // 一次跳号最多计入多少丢失，避免一次断流把估计顶满
+	estLoSpan   = 1 << 20 // 统计起点最多落后 hi 这么多，防止 int32 比较溢出
 )
 
 // lossEst 按数据片序号统计丢包；所有方法都在 Decoder.mu 下调用
 type lossEst struct {
 	has              bool
-	hi               uint32 // 已见的最大数据序号
+	lo, hi           uint32 // 本轮统计起点 / 已见的最大数据序号
 	exp, got         int    // 原始丢包窗口
 	rexp, rgot, rrec int    // 残余丢包窗口
 	ewma             float64
@@ -24,23 +25,37 @@ type lossEst struct {
 	seq              uint32
 }
 
+// reset 序号跳变：重新对齐，保留平滑值
 func (e *lossEst) reset() { e.has = false }
+
+// restart 换路：丢弃旧路径的全部统计；反馈序号保持递增
+func (e *lossEst) restart() { *e = lossEst{seq: e.seq} }
+
+func (e *lossEst) before(seq uint32) bool { return e.has && int32(seq-e.lo) < 0 }
 
 // onData 每个去重后的数据片调用一次
 func (e *lossEst) onData(seq uint32) {
-	e.got++
-	e.rgot++
 	if !e.has {
-		e.has, e.hi = true, seq
+		e.has, e.lo, e.hi = true, seq, seq
+		e.got++
+		e.rgot++
 		e.exp++
 		e.rexp++
 		return
 	}
+	if e.before(seq) {
+		return // 统计起点之前的迟到包（换路前在途的）
+	}
+	e.got++
+	e.rgot++
 	d := int32(seq - e.hi)
 	if d <= 0 {
 		return // 晚到的包：跳号时已计入期望
 	}
 	e.hi = seq
+	if e.hi-e.lo > estLoSpan {
+		e.lo = e.hi - estLoSpan
+	}
 	if d > estMaxGap {
 		d = estMaxGap
 	}
@@ -48,7 +63,11 @@ func (e *lossEst) onData(seq uint32) {
 	e.rexp += int(d)
 }
 
-func (e *lossEst) onRecovered() { e.rrec++ }
+func (e *lossEst) onRecovered(seq uint32) {
+	if !e.before(seq) {
+		e.rrec++
+	}
+}
 
 func (e *lossEst) report(rtt time.Duration) proto.Feedback {
 	if e.exp >= estMinWin {
@@ -63,6 +82,10 @@ func (e *lossEst) report(rtt time.Duration) proto.Feedback {
 		}
 		e.exp, e.got = 0, 0
 	}
+	loss := proto.LossNone
+	if e.warm {
+		loss = permille(e.ewma)
+	}
 	resid := proto.ResidNone
 	if e.rexp >= estResidWin {
 		resid = permille(lostRatio(e.rgot+e.rrec, e.rexp))
@@ -75,7 +98,7 @@ func (e *lossEst) report(rtt time.Duration) proto.Feedback {
 	} else if ms > 65535 {
 		ms = 65535
 	}
-	return proto.Feedback{Seq: e.seq, LossPm: permille(e.ewma), ResidPm: resid, RttMs: uint16(ms)}
+	return proto.Feedback{Seq: e.seq, LossPm: loss, ResidPm: resid, RttMs: uint16(ms)}
 }
 
 func lostRatio(got, exp int) float64 {

@@ -1,4 +1,4 @@
-// Package server 服务端：上行收中转流量转给后端，下行直连回客户端。
+// Package server 服务端：上行（中转或直连）转给后端，下行直连回客户端。
 package server
 
 import (
@@ -17,16 +17,34 @@ import (
 	"hy2shim/internal/proto"
 )
 
+const (
+	pathRelay  int32 = 0
+	pathDirect int32 = 1
+
+	pathDebounce = time.Second // 换路后这么久内不认回切，挡住旧路径的迟到包
+)
+
+func pathName(p int32) string {
+	if p == pathDirect {
+		return "direct"
+	}
+	return "relay"
+}
+
 type session struct {
-	sid       proto.SID
-	backend   *net.UDPConn
-	downAddr  atomic.Pointer[netip.AddrPort]
-	lastTs    uint64 // 仅 ctrlLoop 访问
-	lastPunch atomic.Int64
-	upPkts    atomic.Uint64
-	downPkts  atomic.Uint64
-	downEnc   *fec.Encoder
-	upDec     *fec.Decoder
+	sid        proto.SID
+	backend    *net.UDPConn
+	downAddr   atomic.Pointer[netip.AddrPort]
+	prevAddr   atomic.Pointer[netip.AddrPort] // 上一个下行地址：跳端口过渡期仍接受它的直连上行
+	lastTs     uint64                         // 仅 ctrlLoop 访问
+	lastPunch  atomic.Int64
+	upPkts     atomic.Uint64
+	directPkts atomic.Uint64
+	downPkts   atomic.Uint64
+	upPath     atomic.Int32
+	pathAt     atomic.Int64
+	downEnc    *fec.Encoder
+	upDec      *fec.Decoder
 }
 
 func (ss *session) close() {
@@ -39,9 +57,43 @@ func (ss *session) close() {
 	}
 }
 
+// fromPeer 是否来自该会话经 punch 认证过的下行地址
+func (ss *session) fromPeer(a netip.AddrPort) bool {
+	if p := ss.downAddr.Load(); p != nil && *p == a {
+		return true
+	}
+	if p := ss.prevAddr.Load(); p != nil && *p == a {
+		return true
+	}
+	return false
+}
+
+// notePath 记录上行实际走的路径；换路时重置上行丢包统计
+func (ss *session) notePath(p int32) {
+	if ss.upPath.Load() == p {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := ss.pathAt.Load()
+	if last != 0 && now-last < int64(pathDebounce) {
+		return
+	}
+	if !ss.pathAt.CompareAndSwap(last, now) {
+		return
+	}
+	if old := ss.upPath.Swap(p); old == p {
+		return
+	}
+	if ss.upDec != nil {
+		ss.upDec.RestartLoss()
+	}
+	log.Printf("session %x: up path -> %s", ss.sid, pathName(p))
+}
+
 func (ss *session) logStats() {
 	var b strings.Builder
-	fmt.Fprintf(&b, "session %x: up_rx=%d", ss.sid, ss.upPkts.Load())
+	fmt.Fprintf(&b, "session %x: up_rx=%d up_direct=%d up_path=%s",
+		ss.sid, ss.upPkts.Load(), ss.directPkts.Load(), pathName(ss.upPath.Load()))
 	if ss.upDec != nil {
 		st := ss.upDec.Stats()
 		fmt.Fprintf(&b, " up_rec=%d up_lost=%d up_loss=%.1f%%", st.Recovered, st.Skipped, ss.upDec.Loss()*100)
@@ -144,9 +196,9 @@ func (s *server) getOrCreate(sid proto.SID) *session {
 	return ss
 }
 
+// ctrlLoop downConn：punch / 直连探测 / 下行反馈 / 直连上行数据
 func (s *server) ctrlLoop() {
-	buf := make([]byte, proto.BufSize)
-	skew := int64(s.cfg.ClockSkewS) * 1e9
+	buf := make([]byte, proto.BufSize+fec.Overhead)
 	for {
 		n, from, err := s.downConn.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -154,40 +206,111 @@ func (s *server) ctrlLoop() {
 			continue
 		}
 		pkt := buf[:n]
-		sid, ts, ok := proto.ParseCtrl(s.key, proto.LabelPunch, pkt)
-		if !ok {
-			s.onFeedback(pkt)
+		if n >= proto.CtrlMin && n <= proto.FbMax && s.handleCtrl(pkt, from) {
 			continue
 		}
-		now := time.Now().UnixNano()
-		if d := now - int64(ts); d > skew || d < -skew {
-			log.Printf("session %x: clock skew too large (%v), check NTP", sid, time.Duration(d))
-			continue
-		}
-		ss := s.getOrCreate(sid)
-		if ss == nil || ts <= ss.lastTs {
-			continue
-		}
-		ss.lastTs = ts
-		ss.lastPunch.Store(now)
-		if old := ss.downAddr.Load(); old == nil || *old != from {
-			f := from
-			ss.downAddr.Store(&f)
-			log.Printf("session %x: down -> %s", sid, from)
-		}
-		_, _ = s.downConn.WriteToUDPAddrPort(proto.BuildCtrl(s.key, proto.LabelPong, sid, ts), from)
+		s.onDirectData(pkt, from)
 	}
 }
 
-// onFeedback 客户端回报的下行情况；不更新 downAddr、不建 session
-func (s *server) onFeedback(pkt []byte) {
-	sid, fb, ok := proto.ParseFeedback(s.key, proto.LabelFbDown, pkt)
-	if !ok {
+func (s *server) handleCtrl(pkt []byte, from netip.AddrPort) bool {
+	sid, ts, idx := proto.MatchCtrl(s.key, pkt, proto.LabelPunch, proto.LabelProbeD)
+	switch idx {
+	case 0:
+		s.onPunch(sid, ts, from)
+		return true
+	case 1:
+		// 只回应已认证的下行地址，防止被当反射器
+		if ss := s.lookup(sid); ss != nil && ss.fromPeer(from) {
+			_, _ = s.downConn.WriteToUDPAddrPort(proto.BuildCtrl(s.key, proto.LabelAckD, sid, ts), from)
+		}
+		return true
+	}
+	if sid, fb, ok := proto.ParseFeedback(s.key, proto.LabelFbDown, pkt); ok {
+		if ss := s.lookup(sid); ss != nil && ss.downEnc != nil {
+			ss.downEnc.OnFeedback(fb)
+		}
+		return true
+	}
+	return false
+}
+
+func (s *server) onPunch(sid proto.SID, ts uint64, from netip.AddrPort) {
+	now := time.Now().UnixNano()
+	skew := int64(s.cfg.ClockSkewS) * 1e9
+	if d := now - int64(ts); d > skew || d < -skew {
+		log.Printf("session %x: clock skew too large (%v), check NTP", sid, time.Duration(d))
 		return
 	}
-	if ss := s.lookup(sid); ss != nil && ss.downEnc != nil {
-		ss.downEnc.OnFeedback(fb)
+	ss := s.getOrCreate(sid)
+	if ss == nil || ts <= ss.lastTs {
+		return
 	}
+	ss.lastTs = ts
+	ss.lastPunch.Store(now)
+	if old := ss.downAddr.Load(); old == nil || *old != from {
+		f := from
+		ss.prevAddr.Store(old)
+		ss.downAddr.Store(&f)
+		log.Printf("session %x: down -> %s", sid, from)
+	}
+	_, _ = s.downConn.WriteToUDPAddrPort(proto.BuildCtrl(s.key, proto.LabelPong, sid, ts), from)
+}
+
+// onDirectData 直连上行：[sid][payload]，必须来自已认证的下行地址
+func (s *server) onDirectData(pkt []byte, from netip.AddrPort) {
+	if len(pkt) <= proto.SidLen {
+		return
+	}
+	var sid proto.SID
+	copy(sid[:], pkt[:proto.SidLen])
+	ss := s.lookup(sid)
+	if ss == nil || !ss.fromPeer(from) {
+		return
+	}
+	ss.directPkts.Add(1)
+	s.upInput(ss, pkt[proto.SidLen:], pathDirect)
+}
+
+// upLoop upConn：中转探测 / 中转上行数据
+func (s *server) upLoop() {
+	buf := make([]byte, proto.BufSize+fec.Overhead)
+	for {
+		n, _, err := s.upConn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		pkt := buf[:n]
+		if n >= proto.CtrlMin && n <= proto.CtrlMax {
+			if sid, ts, idx := proto.MatchCtrl(s.key, pkt, proto.LabelProbeR); idx == 0 {
+				if ss := s.lookup(sid); ss != nil {
+					s.sendDown(ss, proto.BuildCtrl(s.key, proto.LabelAckR, sid, ts))
+				}
+				continue
+			}
+		}
+		if n <= proto.SidLen {
+			continue
+		}
+		var sid proto.SID
+		copy(sid[:], pkt[:proto.SidLen])
+		ss := s.lookup(sid)
+		if ss == nil {
+			continue
+		}
+		s.upInput(ss, pkt[proto.SidLen:], pathRelay)
+	}
+}
+
+func (s *server) upInput(ss *session, p []byte, path int32) {
+	ss.notePath(path)
+	ss.upPkts.Add(1)
+	if ss.upDec != nil {
+		ss.upDec.Input(p)
+		return
+	}
+	_, _ = ss.backend.Write(p)
 }
 
 // feedbackLoop 定期把上行接收情况经下行直连回报给客户端
@@ -211,32 +334,6 @@ func (s *server) feedbackLoop() {
 			fb := ss.upDec.Report(0) // 服务端测不到上行 RTT
 			s.sendDown(ss, proto.BuildFeedback(s.key, proto.LabelFbUp, ss.sid, fb))
 		}
-	}
-}
-
-func (s *server) upLoop() {
-	buf := make([]byte, proto.BufSize+fec.Overhead)
-	for {
-		n, _, err := s.upConn.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			time.Sleep(10 * time.Millisecond)
-			continue
-		}
-		if n <= proto.SidLen {
-			continue
-		}
-		var sid proto.SID
-		copy(sid[:], buf[:proto.SidLen])
-		ss := s.lookup(sid)
-		if ss == nil {
-			continue
-		}
-		ss.upPkts.Add(1)
-		if ss.upDec != nil {
-			ss.upDec.Input(buf[proto.SidLen:n])
-			continue
-		}
-		_, _ = ss.backend.Write(buf[proto.SidLen:n])
 	}
 }
 

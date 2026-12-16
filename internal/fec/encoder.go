@@ -185,3 +185,10 @@ func (e *Encoder) AdaptInfo() string {
 	}
 	return e.ad.info()
 }
+
+// SwitchPath 上行换路时调用；自适应状态按路径分别记忆
+func (e *Encoder) SwitchPath(path int) {
+	if e.ad != nil {
+		e.ad.switchPath(path)
+	}
+}
