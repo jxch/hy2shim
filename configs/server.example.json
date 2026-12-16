@@ -7,7 +7,6 @@
   "max_sessions": 256,
   "session_timeout_s": 60,
   "relay_down_bytes": 256,
-  "fec_data": 10,
-  "fec_parity": 3,
-  "fec_flush_ms": 10
+  "fec_up":   { "data": 20, "parity": 2, "flush_ms": 5, "hold_ms": 30 },
+  "fec_down": { "data": 10, "parity": 8, "flush_ms": 5, "hold_ms": 40 }
 }

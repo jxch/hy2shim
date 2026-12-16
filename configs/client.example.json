@@ -10,8 +10,6 @@
   "punch_interval_ms": 5000,
   "idle_timeout_s": 180,
   "dead_timeout_s": 20,
-  "fec_data": 10,
-  "fec_parity": 3,
-  "relay_fec_data": 24,
-  "relay_fec_parity": 2
+  "fec_up":   { "data": 20, "parity": 2, "flush_ms": 5, "hold_ms": 30 },
+  "fec_down": { "data": 10, "parity": 8, "flush_ms": 5, "hold_ms": 40 }
 }

@@ -1,4 +1,4 @@
-// hy2shim: Hysteria2 上行/小包回程走中转(带低开销FEC) + 下行大包直连(带FEC与端口跳跃)
+// hy2shim: Hysteria2 上行经中转、下行直连的 UDP shim（端口跳跃 + 双向可选 FEC）
 // 用法: hy2shim -c /etc/hy2shim/config.json   (mode: client | server)
 package main
 
@@ -21,11 +21,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/reedsolomon"
 )
 
 const (
 	sidLen       = 8
-	upHdrLen     = sidLen + 4 // sid(8) + upGen(4)
 	macLen       = 16
 	ctrlMin      = sidLen + 8 + macLen // 32
 	ctrlMaxPad   = 31
@@ -36,9 +37,12 @@ const (
 	downDrain    = 5 * time.Second
 	upCloseDelay = 2 * time.Second
 
-	fecHdrLen    = 7  // groupID(4) + idx(1) + dataShards(1) + parityShards(1)
-	maxFECShards = 64 // D + P <= 64
-	decWindow    = 64 // 解码滑动窗口大小
+	fecHdr       = 6          // seq/start(4) + idx(1) + n(1)
+	fecOver      = fecHdr + 2 // 数据片额外 2 字节长度，与校验片开销一致
+	fecMaxGroups = 256
+	fecMaxHold   = 4096
+	fecResetWin  = 1 << 15
+	fecFastGive  = 3 * time.Millisecond // 后续组校验片已到时，放弃空洞前的宽限
 )
 
 var (
@@ -46,10 +50,56 @@ var (
 	labelPong  = []byte("hy2shim/pong/v1")
 )
 
+// FecCfg 单方向 FEC 配置；两端必须一致
+type FecCfg struct {
+	Data    int `json:"data"`     // k，1..64，默认 10
+	Parity  int `json:"parity"`   // m，0=关闭，最大 64
+	FlushMs int `json:"flush_ms"` // 发送端：组未满最多等多久发校验片，默认 5
+	HoldMs  int `json:"hold_ms"`  // 接收端：重排等待上限，默认 30，-1=不重排
+}
+
+func (f *FecCfg) on() bool { return f.Parity > 0 }
+
+func (f *FecCfg) setDefaults() {
+	if f.Parity <= 0 {
+		f.Parity = 0
+		return
+	}
+	if f.Data == 0 {
+		f.Data = 10
+	}
+	if f.FlushMs <= 0 {
+		f.FlushMs = 5
+	}
+	if f.HoldMs == 0 {
+		f.HoldMs = 30
+	}
+}
+
+func (f *FecCfg) check(name string) error {
+	if f.on() && (f.Data < 1 || f.Data > 64 || f.Parity > 64) {
+		return fmt.Errorf("%s: data must be 1..64, parity 0..64", name)
+	}
+	return nil
+}
+
+func (f *FecCfg) holdDur() time.Duration {
+	if f.HoldMs < 0 {
+		return 0
+	}
+	return time.Duration(f.HoldMs) * time.Millisecond
+}
+
+func (f FecCfg) String() string {
+	if !f.on() {
+		return "off"
+	}
+	return fmt.Sprintf("%d+%d(flush=%dms,hold=%dms)", f.Data, f.Parity, f.FlushMs, f.HoldMs)
+}
+
 type Config struct {
 	Mode string `json:"mode"`
 	PSK  string `json:"psk"`
-
 	// client
 	Listen          string `json:"listen"`
 	UpRelay         string `json:"up_relay"`
@@ -60,7 +110,6 @@ type Config struct {
 	PunchIntervalMs int    `json:"punch_interval_ms"`
 	IdleTimeoutS    int    `json:"idle_timeout_s"`
 	DeadTimeoutS    int    `json:"dead_timeout_s"`
-
 	// server
 	UpListen        string `json:"up_listen"`
 	DownListen      string `json:"down_listen"`
@@ -68,17 +117,9 @@ type Config struct {
 	MaxSessions     int    `json:"max_sessions"`
 	SessionTimeoutS int    `json:"session_timeout_s"`
 	ClockSkewS      int    `json:"clock_skew_s"`
-	RelayDownBytes  int    `json:"relay_down_bytes"` // <=该字节数的下行回包走中转，默认256，-1禁用
-
-	// 直连下行 FEC (client 和 server 保持一致，默认 10+3，设 -1 禁用)
-	FECData    int `json:"fec_data"`
-	FECParity  int `json:"fec_parity"`
-	FECFlushMs int `json:"fec_flush_ms"`
-
-	// 中转链路双向 FEC (client 和 server 保持一致，默认 16+2，设 -1 禁用)
-	RelayFECData    int `json:"relay_fec_data"`
-	RelayFECParity  int `json:"relay_fec_parity"`
-	RelayFECFlushMs int `json:"relay_fec_flush_ms"`
+	// FEC
+	FecUp   FecCfg `json:"fec_up"`
+	FecDown FecCfg `json:"fec_down"`
 }
 
 func setDefaults(c *Config) {
@@ -100,421 +141,8 @@ func setDefaults(c *Config) {
 	if c.ClockSkewS == 0 {
 		c.ClockSkewS = 300
 	}
-	if c.RelayDownBytes == 0 {
-		c.RelayDownBytes = 256
-	}
-	if c.FECData == 0 {
-		c.FECData = 10
-	}
-	if c.FECParity == 0 {
-		c.FECParity = 3
-	}
-	if c.FECFlushMs == 0 {
-		c.FECFlushMs = 10
-	}
-	if c.RelayFECData == 0 {
-		c.RelayFECData = 16
-	}
-	if c.RelayFECParity == 0 {
-		c.RelayFECParity = 2
-	}
-	if c.RelayFECFlushMs == 0 {
-		c.RelayFECFlushMs = 15
-	}
-}
-
-func (c *Config) fecEnabled() bool {
-	return c.FECData > 0 && c.FECParity > 0
-}
-
-func (c *Config) relayFECEnabled() bool {
-	return c.RelayFECData > 0 && c.RelayFECParity > 0
-}
-
-// ---------- GF(2^8) Reed-Solomon FEC (Cauchy 矩阵) ----------
-
-var (
-	gfExp    [512]byte
-	gfLog    [256]byte
-	gfMulTab [256][256]byte
-)
-
-func init() {
-	x := 1
-	for i := 0; i < 255; i++ {
-		gfExp[i] = byte(x)
-		gfExp[i+255] = byte(x)
-		gfLog[x] = byte(i)
-		x <<= 1
-		if x&0x100 != 0 {
-			x ^= 0x11d
-		}
-	}
-	for a := 1; a < 256; a++ {
-		for b := 1; b < 256; b++ {
-			gfMulTab[a][b] = gfExp[int(gfLog[a])+int(gfLog[b])]
-		}
-	}
-}
-
-func gfInv(a byte) byte {
-	return gfExp[255-int(gfLog[a])]
-}
-
-func rsCoeff(d, parityIdx, col int) byte {
-	return gfInv(byte(d+parityIdx) ^ byte(col))
-}
-
-func rsRecover(shards [][]byte, d, p, shardSize int) bool {
-	var rows [maxFECShards]int
-	n := 0
-	allData := true
-	for i := 0; i < d; i++ {
-		if shards[i] != nil {
-			rows[n] = i
-			n++
-		} else {
-			allData = false
-		}
-	}
-	if allData {
-		return true
-	}
-	for i := d; i < d+p && n < d; i++ {
-		if shards[i] != nil {
-			rows[n] = i
-			n++
-		}
-	}
-	if n < d {
-		return false
-	}
-
-	var mat [maxFECShards][maxFECShards]byte
-	var inv [maxFECShards][maxFECShards]byte
-	for r := 0; r < d; r++ {
-		sr := rows[r]
-		if sr < d {
-			mat[r][sr] = 1
-		} else {
-			pi := sr - d
-			for c := 0; c < d; c++ {
-				mat[r][c] = rsCoeff(d, pi, c)
-			}
-		}
-		inv[r][r] = 1
-	}
-
-	for col := 0; col < d; col++ {
-		piv := -1
-		for r := col; r < d; r++ {
-			if mat[r][col] != 0 {
-				piv = r
-				break
-			}
-		}
-		if piv == -1 {
-			return false
-		}
-		if piv != col {
-			mat[col], mat[piv] = mat[piv], mat[col]
-			inv[col], inv[piv] = inv[piv], inv[col]
-		}
-		if mat[col][col] != 1 {
-			sc := gfInv(mat[col][col])
-			mr := &gfMulTab[sc]
-			for j := 0; j < d; j++ {
-				mat[col][j] = mr[mat[col][j]]
-				inv[col][j] = mr[inv[col][j]]
-			}
-		}
-		for r := 0; r < d; r++ {
-			if r == col || mat[r][col] == 0 {
-				continue
-			}
-			mr := &gfMulTab[mat[r][col]]
-			for j := 0; j < d; j++ {
-				mat[r][j] ^= mr[mat[col][j]]
-				inv[r][j] ^= mr[inv[col][j]]
-			}
-		}
-	}
-
-	for m := 0; m < d; m++ {
-		if shards[m] != nil {
-			continue
-		}
-		out := make([]byte, shardSize)
-		for j := 0; j < d; j++ {
-			c := inv[m][j]
-			if c == 0 {
-				continue
-			}
-			src := shards[rows[j]]
-			lim := len(src)
-			if lim > shardSize {
-				lim = shardSize
-			}
-			mr := &gfMulTab[c]
-			for k := 0; k < lim; k++ {
-				out[k] ^= mr[src[k]]
-			}
-		}
-		shards[m] = out
-	}
-	return true
-}
-
-// 通用 FEC 编码器（prefixLen 用于零拷贝预留 sid / upGen 包头）
-type fecEncoder struct {
-	mu         sync.Mutex
-	prefixLen  int
-	sendFn     func(pkt []byte)
-	d          int
-	p          int
-	flushDelay time.Duration
-
-	groupID     uint32
-	count       int
-	maxShardLen int
-	shards      [][]byte
-	timer       *time.Timer
-	closed      bool
-}
-
-func newFECEncoder(prefixLen, d, p int, flushDelay time.Duration, sendFn func([]byte)) *fecEncoder {
-	return &fecEncoder{
-		prefixLen:  prefixLen,
-		sendFn:     sendFn,
-		d:          d,
-		p:          p,
-		flushDelay: flushDelay,
-		shards:     make([][]byte, d),
-	}
-}
-
-func (e *fecEncoder) feed(payload []byte) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
-		return
-	}
-
-	// 1. 立即发送原始数据分片，0 缓冲延迟
-	off := e.prefixLen
-	pkt := make([]byte, off+fecHdrLen+len(payload))
-	binary.BigEndian.PutUint32(pkt[off:off+4], e.groupID)
-	pkt[off+4] = byte(e.count)
-	pkt[off+5] = 0
-	pkt[off+6] = 0
-	copy(pkt[off+fecHdrLen:], payload)
-	e.sendFn(pkt)
-
-	// 2. 缓存 [2B origLen | payload]
-	sh := make([]byte, 2+len(payload))
-	binary.BigEndian.PutUint16(sh[0:2], uint16(len(payload)))
-	copy(sh[2:], payload)
-	e.shards[e.count] = sh
-	if len(sh) > e.maxShardLen {
-		e.maxShardLen = len(sh)
-	}
-	e.count++
-
-	if e.count == e.d {
-		if e.timer != nil {
-			e.timer.Stop()
-		}
-		e.emitParityLocked()
-		return
-	}
-	if e.count == 1 {
-		gid := e.groupID
-		if e.timer != nil {
-			e.timer.Stop()
-		}
-		e.timer = time.AfterFunc(e.flushDelay, func() { e.flush(gid) })
-	}
-}
-
-func (e *fecEncoder) flush(gid uint32) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed || e.count == 0 || e.groupID != gid {
-		return
-	}
-	e.emitParityLocked()
-}
-
-func (e *fecEncoder) emitParityLocked() {
-	d := e.count
-	// 部分块提前刷出时按比例缩减校验包数量，避免稀疏小包浪费带宽
-	p := (d*e.p + e.d - 1) / e.d
-	if p < 1 {
-		p = 1
-	} else if p > e.p {
-		p = e.p
-	}
-
-	off := e.prefixLen
-	sz := e.maxShardLen
-	pkt := make([]byte, off+fecHdrLen+sz)
-	binary.BigEndian.PutUint32(pkt[off:off+4], e.groupID)
-	pkt[off+5] = byte(d)
-	pkt[off+6] = byte(p)
-
-	for i := 0; i < p; i++ {
-		pkt[off+4] = byte(d + i)
-		par := pkt[off+fecHdrLen:]
-		clear(par)
-		for j := 0; j < d; j++ {
-			c := rsCoeff(d, i, j)
-			mr := &gfMulTab[c]
-			src := e.shards[j]
-			for k := 0; k < len(src); k++ {
-				par[k] ^= mr[src[k]]
-			}
-		}
-		e.sendFn(pkt)
-	}
-
-	for j := 0; j < d; j++ {
-		e.shards[j] = nil
-	}
-	e.groupID++
-	e.count = 0
-	e.maxShardLen = 0
-}
-
-func (e *fecEncoder) close() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.closed = true
-	if e.timer != nil {
-		e.timer.Stop()
-	}
-}
-
-// 通用 FEC 解码器
-type decSlot struct {
-	init      bool
-	groupID   uint32
-	d         int
-	p         int
-	shardSize int
-	received  int
-	done      bool
-	shards    [maxFECShards][]byte
-	emitted   [maxFECShards]bool
-}
-
-type fecDecoder struct {
-	mu         sync.Mutex
-	hasMax     bool
-	maxGroupID uint32
-	slots      [decWindow]decSlot
-}
-
-func (d *fecDecoder) receive(pkt []byte) (out [][]byte, recov uint64) {
-	if len(pkt) < fecHdrLen {
-		return nil, 0
-	}
-	gid := binary.BigEndian.Uint32(pkt[0:4])
-	idx := int(pkt[4])
-	ds := int(pkt[5])
-	ps := int(pkt[6])
-	body := pkt[fecHdrLen:]
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if !d.hasMax {
-		d.hasMax = true
-		d.maxGroupID = gid
-	} else {
-		diff := int32(gid - d.maxGroupID)
-		if diff <= -decWindow {
-			return nil, 0
-		}
-		if diff > 0 {
-			d.maxGroupID = gid
-		}
-	}
-
-	slot := &d.slots[gid%decWindow]
-	if !slot.init || slot.groupID != gid {
-		*slot = decSlot{init: true, groupID: gid}
-	}
-	if slot.done || idx >= maxFECShards {
-		return nil, 0
-	}
-
-	if ds == 0 {
-		if !slot.emitted[idx] {
-			slot.emitted[idx] = true
-			cp := make([]byte, len(body))
-			copy(cp, body)
-			out = append(out, cp)
-		}
-		if slot.shards[idx] == nil {
-			sh := make([]byte, 2+len(body))
-			binary.BigEndian.PutUint16(sh[0:2], uint16(len(body)))
-			copy(sh[2:], body)
-			slot.shards[idx] = sh
-			slot.received++
-			if len(sh) > slot.shardSize {
-				slot.shardSize = len(sh)
-			}
-		}
-	} else {
-		if ps < 1 || ds+ps > maxFECShards || idx < ds || idx >= ds+ps || len(body) < 2 {
-			return nil, 0
-		}
-		slot.d = ds
-		slot.p = ps
-		if len(body) > slot.shardSize {
-			slot.shardSize = len(body)
-		}
-		if slot.shards[idx] == nil {
-			sh := make([]byte, len(body))
-			copy(sh, body)
-			slot.shards[idx] = sh
-			slot.received++
-		}
-	}
-
-	if slot.d > 0 {
-		allEmitted := true
-		for i := 0; i < slot.d; i++ {
-			if !slot.emitted[i] {
-				allEmitted = false
-				break
-			}
-		}
-		if allEmitted {
-			slot.done = true
-			return out, recov
-		}
-		if slot.received >= slot.d && rsRecover(slot.shards[:slot.d+slot.p], slot.d, slot.p, slot.shardSize) {
-			for i := 0; i < slot.d; i++ {
-				if slot.emitted[i] {
-					continue
-				}
-				sh := slot.shards[i]
-				if len(sh) >= 2 {
-					origLen := int(binary.BigEndian.Uint16(sh[0:2]))
-					if 2+origLen <= len(sh) {
-						cp := make([]byte, origLen)
-						copy(cp, sh[2:2+origLen])
-						out = append(out, cp)
-						recov++
-					}
-				}
-				slot.emitted[i] = true
-			}
-			slot.done = true
-		}
-	}
-	return out, recov
+	c.FecUp.setDefaults()
+	c.FecDown.setDefaults()
 }
 
 // ---------- 端口范围 ----------
@@ -589,39 +217,449 @@ func closeLater(c *net.UDPConn, d time.Duration) {
 	}
 }
 
-// ---------- client ----------
+// ---------- FEC 编码 ----------
+// 数据片: [prefix][seq:4][idx:1][0:1][len:2][payload]
+// 校验片: [prefix][start:4][k+j:1][n:1][parity]
 
-type upSock struct {
-	conn *net.UDPConn
-	gen  uint32
+type fecEnc struct {
+	mu         sync.Mutex
+	k, m       int
+	rs         reedsolomon.Encoder
+	pl         int
+	send       func([]byte)
+	flushIv    time.Duration
+	timer      *time.Timer
+	deadline   time.Time
+	armed      bool
+	closed     bool
+	shards     [][]byte
+	view       [][]byte
+	lens       []int
+	n, maxLen  int
+	seq, start uint32
+	dpkt, ppkt []byte
+	parPkts    atomic.Uint64
 }
 
+func newFecEnc(f *FecCfg, prefix []byte, send func([]byte)) (*fecEnc, error) {
+	rs, err := reedsolomon.New(f.Data, f.Parity)
+	if err != nil {
+		return nil, err
+	}
+	k, m := f.Data, f.Parity
+	e := &fecEnc{k: k, m: m, rs: rs, pl: len(prefix), send: send,
+		flushIv: time.Duration(f.FlushMs) * time.Millisecond,
+		shards:  make([][]byte, k+m), view: make([][]byte, k+m), lens: make([]int, k),
+		dpkt: make([]byte, len(prefix)+fecOver+bufSize),
+		ppkt: make([]byte, len(prefix)+fecOver+bufSize)}
+	copy(e.dpkt, prefix)
+	copy(e.ppkt, prefix)
+	for i := range e.shards {
+		e.shards[i] = make([]byte, 2+bufSize)
+	}
+	var r [4]byte
+	_, _ = rand.Read(r[:])
+	e.seq = binary.BigEndian.Uint32(r[:])
+	e.start = e.seq
+	e.timer = time.AfterFunc(time.Hour, e.onTimer)
+	e.timer.Stop()
+	return e, nil
+}
+
+// 数据片立即发出，不等组满
+func (e *fecEnc) write(p []byte) {
+	if len(p) > bufSize {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return
+	}
+	idx := e.n
+	h := e.dpkt[e.pl:]
+	binary.BigEndian.PutUint32(h[0:4], e.seq)
+	h[4], h[5] = byte(idx), 0
+	binary.BigEndian.PutUint16(h[6:8], uint16(len(p)))
+	copy(h[fecOver:], p)
+	copy(e.shards[idx], h[fecHdr:fecOver+len(p)])
+	e.lens[idx] = len(p)
+	if len(p) > e.maxLen {
+		e.maxLen = len(p)
+	}
+	e.n++
+	e.seq++
+	e.send(e.dpkt[:e.pl+fecOver+len(p)])
+	if e.n >= e.k {
+		e.flushLocked()
+	} else if !e.armed {
+		e.armed = true
+		e.deadline = time.Now().Add(e.flushIv)
+		e.timer.Reset(e.flushIv)
+	}
+}
+
+func (e *fecEnc) onTimer() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || !e.armed {
+		return
+	}
+	if r := time.Until(e.deadline); r > 0 {
+		e.timer.Reset(r)
+		return
+	}
+	e.flushLocked()
+}
+
+func (e *fecEnc) flushLocked() {
+	if e.armed {
+		e.armed = false
+		e.timer.Stop()
+	}
+	if e.n == 0 {
+		return
+	}
+	size := e.maxLen + 2
+	for i := 0; i < e.k; i++ {
+		b := e.shards[i][:size]
+		if i < e.n {
+			clear(b[2+e.lens[i]:])
+		} else {
+			clear(b) // 未满组：虚拟零片
+		}
+		e.view[i] = b
+	}
+	for j := 0; j < e.m; j++ {
+		e.view[e.k+j] = e.shards[e.k+j][:size]
+	}
+	if err := e.rs.Encode(e.view); err == nil {
+		cnt := (e.m*e.n + e.k - 1) / e.k // 未满组按比例少发
+		h := e.ppkt[e.pl:]
+		for j := 0; j < cnt; j++ {
+			binary.BigEndian.PutUint32(h[0:4], e.start)
+			h[4], h[5] = byte(e.k+j), byte(e.n)
+			copy(h[fecHdr:], e.view[e.k+j])
+			e.send(e.ppkt[:e.pl+fecHdr+size])
+			e.parPkts.Add(1)
+		}
+	}
+	e.n, e.maxLen, e.start = 0, 0, e.seq
+}
+
+func (e *fecEnc) close() {
+	e.mu.Lock()
+	e.closed = true
+	e.timer.Stop()
+	e.mu.Unlock()
+}
+
+// ---------- FEC 解码 + 重排 ----------
+
+type fecGroup struct {
+	n    int // 本组数据片数，-1=未知
+	size int
+	seen uint64
+	have int
+	parN int
+	data [][]byte
+	par  [][]byte
+	done bool
+}
+
+type fecDec struct {
+	mu        sync.Mutex
+	k, m      int
+	rs        reedsolomon.Encoder
+	out       func([]byte)
+	groups    map[uint32]*fecGroup
+	order     []uint32
+	hold      time.Duration
+	started   bool
+	next      uint32
+	rbuf      map[uint32][]byte
+	timer     *time.Timer
+	deadline  time.Time
+	parSeen   bool
+	maxPar    uint32 // 已收到校验片的最新组起点
+	closed    bool
+	recovered atomic.Uint64
+	skipped   atomic.Uint64
+}
+
+func newFecDec(f *FecCfg, out func([]byte)) (*fecDec, error) {
+	rs, err := reedsolomon.New(f.Data, f.Parity)
+	if err != nil {
+		return nil, err
+	}
+	d := &fecDec{k: f.Data, m: f.Parity, rs: rs, out: out, hold: f.holdDur(),
+		groups: map[uint32]*fecGroup{}, rbuf: map[uint32][]byte{}}
+	d.timer = time.AfterFunc(time.Hour, d.onTimer)
+	d.timer.Stop()
+	return d, nil
+}
+
+func (d *fecDec) close() {
+	d.mu.Lock()
+	d.closed = true
+	d.timer.Stop()
+	d.mu.Unlock()
+}
+
+func (d *fecDec) input(p []byte) {
+	if len(p) < fecOver {
+		return
+	}
+	x := binary.BigEndian.Uint32(p[0:4])
+	idx, n := int(p[4]), int(p[5])
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	switch {
+	case idx < d.k: // 数据片
+		if int(binary.BigEndian.Uint16(p[6:8])) != len(p)-fecOver {
+			return
+		}
+		d.checkReset(x)
+		start := x - uint32(idx)
+		g := d.group(start)
+		bit := uint64(1) << uint(idx)
+		if g.seen&bit != 0 {
+			return
+		}
+		g.seen |= bit
+		sh := append([]byte(nil), p[fecHdr:]...)
+		if !g.done {
+			g.data[idx] = sh
+			g.have++
+		}
+		d.deliver(x, sh[2:])
+		d.tryRecover(start, g)
+	case idx < d.k+d.m: // 校验片
+		if n < 1 || n > d.k {
+			return
+		}
+		d.checkReset(x)
+		g := d.group(x)
+		j := idx - d.k
+		if !g.done && g.par[j] == nil {
+			size := len(p) - fecHdr
+			if g.n < 0 {
+				g.n, g.size = n, size
+			}
+			if g.n == n && g.size == size {
+				g.par[j] = append([]byte(nil), p[fecHdr:]...)
+				g.parN++
+				d.tryRecover(x, g)
+			}
+		}
+		if !d.parSeen || int32(x-d.maxPar) > 0 {
+			d.parSeen, d.maxPar = true, x
+		}
+		// 后面组的校验片都到了，前面空洞所在组的校验片不会再来了
+		if d.hold > 0 && len(d.rbuf) > 0 && int32(x-d.next) > 0 {
+			d.tighten()
+		}
+	}
+}
+
+func (d *fecDec) group(start uint32) *fecGroup {
+	if g := d.groups[start]; g != nil {
+		return g
+	}
+	g := &fecGroup{n: -1, data: make([][]byte, d.k), par: make([][]byte, d.m)}
+	d.groups[start] = g
+	d.order = append(d.order, start)
+	if len(d.order) > fecMaxGroups {
+		delete(d.groups, d.order[0])
+		d.order = d.order[1:]
+	}
+	return g
+}
+
+func (d *fecDec) finish(g *fecGroup) {
+	g.done = true
+	g.data, g.par = nil, nil
+}
+
+func (d *fecDec) tryRecover(start uint32, g *fecGroup) {
+	if g.done || g.n < 0 {
+		return
+	}
+	if g.have >= g.n {
+		d.finish(g)
+		return
+	}
+	if g.have+g.parN < g.n {
+		return
+	}
+	sh := make([][]byte, d.k+d.m)
+	for i := 0; i < d.k; i++ {
+		switch {
+		case i >= g.n:
+			sh[i] = make([]byte, g.size)
+		case g.data[i] != nil:
+			if len(g.data[i]) > g.size {
+				d.finish(g)
+				return
+			}
+			b := make([]byte, g.size)
+			copy(b, g.data[i])
+			sh[i] = b
+		}
+	}
+	copy(sh[d.k:], g.par)
+	if err := d.rs.ReconstructData(sh); err == nil {
+		for i := 0; i < g.n; i++ {
+			if g.data[i] != nil {
+				continue
+			}
+			b := sh[i]
+			l := int(binary.BigEndian.Uint16(b[:2]))
+			if l == 0 || l+2 > len(b) {
+				continue
+			}
+			g.seen |= 1 << uint(i)
+			d.recovered.Add(1)
+			d.deliver(start+uint32(i), b[2:2+l])
+		}
+	}
+	d.finish(g)
+}
+
+func (d *fecDec) checkReset(x uint32) {
+	if !d.started {
+		return
+	}
+	if diff := int32(x - d.next); diff > fecResetWin || diff < -fecResetWin {
+		d.started, d.parSeen = false, false
+		clear(d.rbuf)
+		clear(d.groups)
+		d.order = d.order[:0]
+		d.timer.Stop()
+	}
+}
+
+func (d *fecDec) deliver(seq uint32, p []byte) {
+	if d.hold <= 0 {
+		d.out(p)
+		return
+	}
+	if !d.started {
+		d.started, d.next = true, seq
+	}
+	switch diff := int32(seq - d.next); {
+	case diff < 0:
+		d.out(p)
+	case diff == 0:
+		d.out(p)
+		d.next++
+		d.drain()
+	default:
+		if _, dup := d.rbuf[seq]; dup {
+			return
+		}
+		d.rbuf[seq] = p
+		if len(d.rbuf) == 1 {
+			d.arm()
+		}
+		if len(d.rbuf) > fecMaxHold {
+			d.skip()
+		}
+	}
+}
+
+func (d *fecDec) drain() {
+	if len(d.rbuf) == 0 {
+		return
+	}
+	for {
+		p, ok := d.rbuf[d.next]
+		if !ok {
+			break
+		}
+		delete(d.rbuf, d.next)
+		d.out(p)
+		d.next++
+	}
+	if len(d.rbuf) == 0 {
+		d.timer.Stop()
+	} else {
+		d.arm()
+	}
+}
+
+// 给头部空洞计时；若已知后续组校验片到过，只给短宽限
+func (d *fecDec) arm() {
+	w := d.hold
+	if d.parSeen && int32(d.maxPar-d.next) > 0 && fecFastGive < w {
+		w = fecFastGive
+	}
+	d.deadline = time.Now().Add(w)
+	d.timer.Reset(w)
+}
+
+func (d *fecDec) tighten() {
+	if dl := time.Now().Add(fecFastGive); dl.Before(d.deadline) {
+		d.deadline = dl
+		d.timer.Reset(fecFastGive)
+	}
+}
+
+func (d *fecDec) skip() {
+	var best uint32
+	found := false
+	for s := range d.rbuf {
+		if !found || int32(s-d.next) < int32(best-d.next) {
+			best, found = s, true
+		}
+	}
+	if !found {
+		return
+	}
+	d.skipped.Add(uint64(best - d.next))
+	d.next = best
+	d.drain()
+}
+
+func (d *fecDec) onTimer() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || len(d.rbuf) == 0 {
+		return
+	}
+	if r := time.Until(d.deadline); r > 0 {
+		d.timer.Reset(r)
+		return
+	}
+	d.skip()
+}
+
+// ---------- client ----------
+
 type cSession struct {
-	sid           [sidLen]byte
-	src           *net.UDPAddr
-	up            atomic.Pointer[upSock]
-	nextUpGen     atomic.Uint32
-	upEnc         *fecEncoder
-	relayDec      fecDecoder
-	down          atomic.Pointer[net.UDPConn]
-	cand          atomic.Pointer[net.UDPConn]
-	candAt        atomic.Int64
-	lastAct       atomic.Int64
-	lastPong      atomic.Int64
-	rtt           atomic.Int64
-	ready         atomic.Bool
-	closed        atomic.Bool
-	tsMu          sync.Mutex
-	lastTs        uint64
-	pmu           sync.Mutex
-	pending       [][]byte
-	dec           fecDecoder
-	upPkts        atomic.Uint64
-	downPkts      atomic.Uint64
-	relayDown     atomic.Uint64
-	fecRecov      atomic.Uint64
-	relayFECRecov atomic.Uint64
-	hops          atomic.Uint64
+	sid      [sidLen]byte
+	src      *net.UDPAddr
+	up       atomic.Pointer[net.UDPConn]
+	down     atomic.Pointer[net.UDPConn]
+	cand     atomic.Pointer[net.UDPConn]
+	candAt   atomic.Int64
+	lastAct  atomic.Int64
+	lastPong atomic.Int64
+	rtt      atomic.Int64
+	ready    atomic.Bool
+	closed   atomic.Bool
+	tsMu     sync.Mutex
+	lastTs   uint64
+	pmu      sync.Mutex
+	pending  [][]byte
+	upPkts   atomic.Uint64
+	downPkts atomic.Uint64
+	hops     atomic.Uint64
+	upEnc    *fecEnc
+	downDec  *fecDec
 }
 
 type client struct {
@@ -650,16 +688,16 @@ func (s *cSession) nextTs() uint64 {
 // 调用方需持有 c.mu
 func (s *cSession) close() {
 	s.closed.Store(true)
-	if s.upEnc != nil {
-		s.upEnc.close()
-	}
-	if u := s.up.Swap(nil); u != nil {
-		u.conn.Close()
-	}
-	for _, p := range []*atomic.Pointer[net.UDPConn]{&s.down, &s.cand} {
+	for _, p := range []*atomic.Pointer[net.UDPConn]{&s.up, &s.down, &s.cand} {
 		if c := p.Swap(nil); c != nil {
 			c.Close()
 		}
+	}
+	if s.upEnc != nil {
+		s.upEnc.close()
+	}
+	if s.downDec != nil {
+		s.downDec.close()
 	}
 }
 
@@ -688,14 +726,14 @@ func runClient(cfg *Config) error {
 		return err
 	}
 	tune(c.ln)
-	log.Printf("client: listen=%s up=%s:%d-%d down=%s:%d-%d hop=%ds down_fec=%d+%d relay_fec=%d+%d",
+	log.Printf("client: listen=%s up=%s:%d-%d down=%s:%d-%d hop=%ds fec_up=%v fec_down=%v",
 		cfg.Listen, c.upIP, c.upPorts.lo, c.upPorts.hi, c.downIP, c.downPorts.lo, c.downPorts.hi,
-		cfg.HopIntervalS, cfg.FECData, cfg.FECParity, cfg.RelayFECData, cfg.RelayFECParity)
+		cfg.HopIntervalS, cfg.FecUp, cfg.FecDown)
 	go c.janitor()
 
 	buf := make([]byte, bufSize)
 	for {
-		n, src, err := c.ln.ReadFromUDP(buf[upHdrLen:])
+		n, src, err := c.ln.ReadFromUDP(buf[sidLen:])
 		if err != nil {
 			log.Printf("listen read: %v", err)
 			time.Sleep(10 * time.Millisecond)
@@ -706,19 +744,17 @@ func runClient(cfg *Config) error {
 			continue
 		}
 		s.lastAct.Store(time.Now().UnixNano())
-		c.sendUp(s, buf, n)
+		copy(buf[:sidLen], s.sid[:])
+		c.sendUp(s, buf[:sidLen+n])
 	}
 }
 
-func (c *client) dialUp(s *cSession) (*upSock, error) {
+func (c *client) dialUp() (*net.UDPConn, error) {
 	u, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: c.upIP, Port: c.upPorts.pick()})
-	if err != nil {
-		return nil, err
+	if err == nil {
+		tune(u)
 	}
-	tune(u)
-	us := &upSock{conn: u, gen: s.nextUpGen.Add(1)}
-	go c.upReadLoop(s, u)
-	return us, nil
+	return u, err
 }
 
 func (c *client) dialDown() (*net.UDPConn, error) {
@@ -743,32 +779,37 @@ func (c *client) get(src *net.UDPAddr) *cSession {
 	if _, err := rand.Read(s.sid[:]); err != nil {
 		return nil
 	}
-	if c.cfg.relayFECEnabled() {
-		s.upEnc = newFECEncoder(upHdrLen, c.cfg.RelayFECData, c.cfg.RelayFECParity,
-			time.Duration(c.cfg.RelayFECFlushMs)*time.Millisecond,
-			func(pkt []byte) {
-				if u := s.up.Load(); u != nil {
-					copy(pkt[:sidLen], s.sid[:])
-					binary.BigEndian.PutUint32(pkt[sidLen:upHdrLen], u.gen)
-					_, _ = u.conn.Write(pkt)
-				}
-			})
+	var err error
+	if c.cfg.FecUp.on() {
+		s.upEnc, err = newFecEnc(&c.cfg.FecUp, s.sid[:], func(b []byte) {
+			if u := s.up.Load(); u != nil {
+				_, _ = u.Write(b)
+			}
+		})
+		if err != nil {
+			log.Printf("fec up: %v", err)
+			return nil
+		}
 	}
-	up, err := c.dialUp(s)
+	if c.cfg.FecDown.on() {
+		s.downDec, err = newFecDec(&c.cfg.FecDown, func(p []byte) {
+			s.downPkts.Add(1)
+			_, _ = c.ln.WriteToUDP(p, s.src)
+		})
+		if err != nil {
+			log.Printf("fec down: %v", err)
+			return nil
+		}
+	}
+	up, err := c.dialUp()
 	if err != nil {
 		log.Printf("dial up: %v", err)
-		if s.upEnc != nil {
-			s.upEnc.close()
-		}
 		return nil
 	}
 	s.up.Store(up)
 	if err := c.rebindDown(s); err != nil {
 		log.Printf("dial down: %v", err)
-		if s.upEnc != nil {
-			s.upEnc.close()
-		}
-		up.conn.Close()
+		up.Close()
 		return nil
 	}
 	c.sessions[k] = s
@@ -778,6 +819,7 @@ func (c *client) get(src *net.UDPAddr) *cSession {
 	return s
 }
 
+// 调用方需持有 c.mu
 func (c *client) rebindDown(s *cSession) error {
 	d, err := c.dialDown()
 	if err != nil {
@@ -846,10 +888,8 @@ func (c *client) hop(s *cSession) {
 	if s.closed.Load() {
 		return
 	}
-	if nu, err := c.dialUp(s); err == nil {
-		if old := s.up.Swap(nu); old != nil {
-			closeLater(old.conn, upCloseDelay)
-		}
+	if nu, err := c.dialUp(); err == nil {
+		closeLater(s.up.Swap(nu), upCloseDelay)
 	}
 	if !s.ready.Load() || s.cand.Load() != nil {
 		return
@@ -875,47 +915,8 @@ func (c *client) promote(s *cSession, d *net.UDPConn) {
 	s.hops.Add(1)
 }
 
-func (c *client) upReadLoop(s *cSession, u *net.UDPConn) {
-	buf := make([]byte, bufSize)
-	relayFEC := c.cfg.relayFECEnabled()
-	for {
-		n, err := u.Read(buf)
-		if err != nil {
-			if isClosed(err) {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-			continue
-		}
-		if n <= sidLen {
-			continue
-		}
-		var sid [sidLen]byte
-		copy(sid[:], buf[:sidLen])
-		if sid != s.sid {
-			continue
-		}
-		if relayFEC {
-			pkts, recov := s.relayDec.receive(buf[sidLen:n])
-			if recov > 0 {
-				s.relayFECRecov.Add(recov)
-			}
-			for _, pkt := range pkts {
-				s.downPkts.Add(1)
-				s.relayDown.Add(1)
-				_, _ = c.ln.WriteToUDP(pkt, s.src)
-			}
-			continue
-		}
-		s.downPkts.Add(1)
-		s.relayDown.Add(1)
-		_, _ = c.ln.WriteToUDP(buf[sidLen:n], s.src)
-	}
-}
-
 func (c *client) downLoop(s *cSession, d *net.UDPConn) {
-	buf := make([]byte, bufSize)
-	fecOn := c.cfg.fecEnabled()
+	buf := make([]byte, bufSize+fecOver)
 	for {
 		n, err := d.Read(buf)
 		if err != nil {
@@ -938,15 +939,8 @@ func (c *client) downLoop(s *cSession, d *net.UDPConn) {
 				continue
 			}
 		}
-		if fecOn {
-			pkts, recov := s.dec.receive(p)
-			if recov > 0 {
-				s.fecRecov.Add(recov)
-			}
-			for _, pkt := range pkts {
-				s.downPkts.Add(1)
-				_, _ = c.ln.WriteToUDP(pkt, s.src)
-			}
+		if s.downDec != nil {
+			s.downDec.input(p)
 			continue
 		}
 		s.downPkts.Add(1)
@@ -954,29 +948,30 @@ func (c *client) downLoop(s *cSession, d *net.UDPConn) {
 	}
 }
 
-// buf 预留了前 upHdrLen 字节，有效负载在 buf[upHdrLen : upHdrLen+n]
-func (c *client) sendUp(s *cSession, buf []byte, n int) {
-	payload := buf[upHdrLen : upHdrLen+n]
+// p = [sid][payload]
+func (c *client) sendUp(s *cSession, p []byte) {
 	if !s.ready.Load() {
 		s.pmu.Lock()
 		if !s.ready.Load() {
 			if len(s.pending) < maxPending {
-				s.pending = append(s.pending, append([]byte(nil), payload...))
+				s.pending = append(s.pending, append([]byte(nil), p...))
 			}
 			s.pmu.Unlock()
 			return
 		}
 		s.pmu.Unlock()
 	}
+	c.writeUp(s, p)
+}
+
+func (c *client) writeUp(s *cSession, p []byte) {
 	s.upPkts.Add(1)
 	if s.upEnc != nil {
-		s.upEnc.feed(payload)
+		s.upEnc.write(p[sidLen:])
 		return
 	}
 	if u := s.up.Load(); u != nil {
-		copy(buf[:sidLen], s.sid[:])
-		binary.BigEndian.PutUint32(buf[sidLen:upHdrLen], u.gen)
-		_, _ = u.conn.Write(buf[:upHdrLen+n])
+		_, _ = u.Write(p)
 	}
 }
 
@@ -989,16 +984,8 @@ func (c *client) markReady(s *cSession) {
 	if s.ready.Load() {
 		return
 	}
-	for _, payload := range s.pending {
-		if s.upEnc != nil {
-			s.upEnc.feed(payload)
-		} else if u := s.up.Load(); u != nil {
-			pkt := make([]byte, upHdrLen+len(payload))
-			copy(pkt[:sidLen], s.sid[:])
-			binary.BigEndian.PutUint32(pkt[sidLen:upHdrLen], u.gen)
-			copy(pkt[upHdrLen:], payload)
-			_, _ = u.conn.Write(pkt)
-		}
+	for _, p := range s.pending {
+		c.writeUp(s, p)
 	}
 	s.pending = nil
 	s.ready.Store(true)
@@ -1027,9 +1014,16 @@ func (c *client) janitor() {
 				s.lastPong.Store(now)
 			}
 			if tick%12 == 0 {
-				log.Printf("session %x: up=%d down=%d(relay=%d fec_rec=%d relay_fec_rec=%d) hops=%d rtt=%v", s.sid,
-					s.upPkts.Load(), s.downPkts.Load(), s.relayDown.Load(), s.fecRecov.Load(),
-					s.relayFECRecov.Load(), s.hops.Load(), time.Duration(s.rtt.Load()))
+				var upPar, rec, lost uint64
+				if s.upEnc != nil {
+					upPar = s.upEnc.parPkts.Load()
+				}
+				if s.downDec != nil {
+					rec, lost = s.downDec.recovered.Load(), s.downDec.skipped.Load()
+				}
+				log.Printf("session %x: up=%d up_par=%d down=%d down_rec=%d down_lost=%d hops=%d rtt=%v",
+					s.sid, s.upPkts.Load(), upPar, s.downPkts.Load(), rec, lost,
+					s.hops.Load(), time.Duration(s.rtt.Load()))
 			}
 		}
 		c.mu.Unlock()
@@ -1039,22 +1033,25 @@ func (c *client) janitor() {
 // ---------- server ----------
 
 type sSession struct {
-	sid        [sidLen]byte
-	backend    *net.UDPConn
-	downAddr   atomic.Pointer[netip.AddrPort]
-	upAddr     atomic.Pointer[netip.AddrPort]
-	upMu       sync.Mutex
-	upGen      uint32
-	upCur      netip.AddrPort
-	upDec      *fecDecoder
-	downFEC    *fecEncoder
-	relayFEC   *fecEncoder
-	lastTs     uint64
-	lastPunch  atomic.Int64
-	upPkts     atomic.Uint64
-	upFECRecov atomic.Uint64
-	downPkts   atomic.Uint64
-	relayDown  atomic.Uint64
+	sid       [sidLen]byte
+	backend   *net.UDPConn
+	downAddr  atomic.Pointer[netip.AddrPort]
+	lastTs    uint64
+	lastPunch atomic.Int64
+	upPkts    atomic.Uint64
+	downPkts  atomic.Uint64
+	downEnc   *fecEnc
+	upDec     *fecDec
+}
+
+func (ss *sSession) close() {
+	ss.backend.Close()
+	if ss.downEnc != nil {
+		ss.downEnc.close()
+	}
+	if ss.upDec != nil {
+		ss.upDec.close()
+	}
 }
 
 type server struct {
@@ -1089,10 +1086,8 @@ func runServer(cfg *Config) error {
 	}
 	tune(s.upConn)
 	tune(s.downConn)
-	log.Printf("server: up=%s down=%s backend=%s relay_down<=%dB down_fec=%d+%d(%dms) relay_fec=%d+%d(%dms)",
-		cfg.UpListen, cfg.DownListen, cfg.Backend, cfg.RelayDownBytes,
-		cfg.FECData, cfg.FECParity, cfg.FECFlushMs,
-		cfg.RelayFECData, cfg.RelayFECParity, cfg.RelayFECFlushMs)
+	log.Printf("server: up=%s down=%s backend=%s fec_up=%v fec_down=%v",
+		cfg.UpListen, cfg.DownListen, cfg.Backend, cfg.FecUp, cfg.FecDown)
 	go s.upLoop()
 	go s.janitor()
 	s.ctrlLoop()
@@ -1122,25 +1117,19 @@ func (s *server) getOrCreate(sid [sidLen]byte) *sSession {
 	}
 	tune(b)
 	ss = &sSession{sid: sid, backend: b}
-	if s.cfg.fecEnabled() {
-		ss.downFEC = newFECEncoder(0, s.cfg.FECData, s.cfg.FECParity,
-			time.Duration(s.cfg.FECFlushMs)*time.Millisecond,
-			func(pkt []byte) {
-				if ap := ss.downAddr.Load(); ap != nil {
-					_, _ = s.downConn.WriteToUDPAddrPort(pkt, *ap)
-				}
-			})
+	if s.cfg.FecDown.on() {
+		if ss.downEnc, err = newFecEnc(&s.cfg.FecDown, nil, func(p []byte) { s.sendDown(ss, p) }); err != nil {
+			log.Printf("fec down: %v", err)
+			b.Close()
+			return nil
+		}
 	}
-	if s.cfg.relayFECEnabled() {
-		ss.upDec = &fecDecoder{}
-		ss.relayFEC = newFECEncoder(sidLen, s.cfg.RelayFECData, s.cfg.RelayFECParity,
-			time.Duration(s.cfg.RelayFECFlushMs)*time.Millisecond,
-			func(pkt []byte) {
-				if uap := ss.upAddr.Load(); uap != nil {
-					copy(pkt[:sidLen], ss.sid[:])
-					_, _ = s.upConn.WriteToUDPAddrPort(pkt, *uap)
-				}
-			})
+	if s.cfg.FecUp.on() {
+		if ss.upDec, err = newFecDec(&s.cfg.FecUp, func(p []byte) { _, _ = b.Write(p) }); err != nil {
+			log.Printf("fec up: %v", err)
+			ss.close()
+			return nil
+		}
 	}
 	ss.lastPunch.Store(time.Now().UnixNano())
 	s.sessions[sid] = ss
@@ -1183,55 +1172,46 @@ func (s *server) ctrlLoop() {
 }
 
 func (s *server) upLoop() {
-	buf := make([]byte, bufSize)
+	buf := make([]byte, bufSize+fecOver)
 	for {
-		n, from, err := s.upConn.ReadFromUDPAddrPort(buf)
+		n, _, err := s.upConn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		if n <= upHdrLen {
+		if n <= sidLen {
 			continue
 		}
 		var sid [sidLen]byte
 		copy(sid[:], buf[:sidLen])
-		upGen := binary.BigEndian.Uint32(buf[sidLen:upHdrLen])
-
 		s.mu.RLock()
 		ss := s.sessions[sid]
 		s.mu.RUnlock()
 		if ss == nil {
 			continue
 		}
-
-		ss.upMu.Lock()
-		if upGen >= ss.upGen && (upGen > ss.upGen || ss.upCur != from) {
-			ss.upGen = upGen
-			ss.upCur = from
-			f := from
-			ss.upAddr.Store(&f)
-		}
-		ss.upMu.Unlock()
-
 		ss.upPkts.Add(1)
 		if ss.upDec != nil {
-			pkts, recov := ss.upDec.receive(buf[upHdrLen:n])
-			if recov > 0 {
-				ss.upFECRecov.Add(recov)
-			}
-			for _, pkt := range pkts {
-				_, _ = ss.backend.Write(pkt)
-			}
+			ss.upDec.input(buf[sidLen:n])
 			continue
 		}
-		_, _ = ss.backend.Write(buf[upHdrLen:n])
+		_, _ = ss.backend.Write(buf[sidLen:n])
 	}
+}
+
+func (s *server) sendDown(ss *sSession, p []byte) bool {
+	ap := ss.downAddr.Load()
+	if ap == nil {
+		return false
+	}
+	_, _ = s.downConn.WriteToUDPAddrPort(p, *ap)
+	return true
 }
 
 func (s *server) backendLoop(ss *sSession) {
 	buf := make([]byte, bufSize)
 	for {
-		n, err := ss.backend.Read(buf[sidLen:])
+		n, err := ss.backend.Read(buf)
 		if err != nil {
 			if isClosed(err) {
 				return
@@ -1239,31 +1219,12 @@ func (s *server) backendLoop(ss *sSession) {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		// 小包（如 QUIC ACK、控制/握手包）经中转返回
-		if s.cfg.RelayDownBytes > 0 && n <= s.cfg.RelayDownBytes {
-			if uap := ss.upAddr.Load(); uap != nil {
-				ss.downPkts.Add(1)
-				ss.relayDown.Add(1)
-				if ss.relayFEC != nil {
-					ss.relayFEC.feed(buf[sidLen : sidLen+n])
-				} else {
-					copy(buf[:sidLen], ss.sid[:])
-					_, _ = s.upConn.WriteToUDPAddrPort(buf[:sidLen+n], *uap)
-				}
-				continue
-			}
-		}
-
-		ap := ss.downAddr.Load()
-		if ap == nil {
+		ss.downPkts.Add(1)
+		if ss.downEnc != nil {
+			ss.downEnc.write(buf[:n])
 			continue
 		}
-		ss.downPkts.Add(1)
-		if ss.downFEC != nil {
-			ss.downFEC.feed(buf[sidLen : sidLen+n])
-		} else {
-			_, _ = s.downConn.WriteToUDPAddrPort(buf[sidLen:sidLen+n], *ap)
-		}
+		s.sendDown(ss, buf[:n])
 	}
 }
 
@@ -1277,20 +1238,21 @@ func (s *server) janitor() {
 		s.mu.Lock()
 		for sid, ss := range s.sessions {
 			if now-ss.lastPunch.Load() > to {
-				ss.backend.Close()
-				if ss.downFEC != nil {
-					ss.downFEC.close()
-				}
-				if ss.relayFEC != nil {
-					ss.relayFEC.close()
-				}
+				ss.close()
 				delete(s.sessions, sid)
 				log.Printf("session %x: expired", sid)
 				continue
 			}
 			if tick%6 == 0 {
-				log.Printf("session %x: up=%d(fec_rec=%d) down=%d(relay=%d)", sid,
-					ss.upPkts.Load(), ss.upFECRecov.Load(), ss.downPkts.Load(), ss.relayDown.Load())
+				var rec, lost, dpar uint64
+				if ss.upDec != nil {
+					rec, lost = ss.upDec.recovered.Load(), ss.upDec.skipped.Load()
+				}
+				if ss.downEnc != nil {
+					dpar = ss.downEnc.parPkts.Load()
+				}
+				log.Printf("session %x: up_rx=%d up_rec=%d up_lost=%d down=%d down_par=%d",
+					sid, ss.upPkts.Load(), rec, lost, ss.downPkts.Load(), dpar)
 			}
 		}
 		s.mu.Unlock()
@@ -1314,11 +1276,11 @@ func main() {
 		log.Fatal("psk too short (>=16)")
 	}
 	setDefaults(&cfg)
-	if cfg.fecEnabled() && cfg.FECData+cfg.FECParity > maxFECShards {
-		log.Fatalf("fec_data + fec_parity must <= %d", maxFECShards)
+	if err := cfg.FecUp.check("fec_up"); err != nil {
+		log.Fatal(err)
 	}
-	if cfg.relayFECEnabled() && cfg.RelayFECData+cfg.RelayFECParity > maxFECShards {
-		log.Fatalf("relay_fec_data + relay_fec_parity must <= %d", maxFECShards)
+	if err := cfg.FecDown.check("fec_down"); err != nil {
+		log.Fatal(err)
 	}
 	switch cfg.Mode {
 	case "client":
