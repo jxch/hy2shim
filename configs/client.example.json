@@ -1,0 +1,17 @@
+{
+  "mode": "client",
+  "psk": "tPbI9Q+bk6rnr2ncSX5TyY9tjw4T5m9d1o7F8en2ozQ=",
+  "listen": "127.0.0.1:30000",
+  "up_relay": "47.104.136.21:30000",
+  "up_ports": "30000-30999",
+  "down_peer": "18.183.179.117:30001",
+  "down_ports": "31000-31999",
+  "hop_interval_s": 30,
+  "punch_interval_ms": 5000,
+  "idle_timeout_s": 180,
+  "dead_timeout_s": 20,
+  "fec_data": 10,
+  "fec_parity": 3,
+  "relay_fec_data": 24,
+  "relay_fec_parity": 2
+}

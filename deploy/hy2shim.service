@@ -1,0 +1,14 @@
+[Unit]
+Description=hy2shim
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hy2shim
+ExecStart=/usr/local/bin/hy2shim -c /etc/hy2shim/config.json
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

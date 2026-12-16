@@ -1,0 +1,13 @@
+{
+  "mode": "server",
+  "psk": "tPbI9Q+bk6rnr2ncSX5TyY9tjw4T5m9d1o7F8en2ozQ=",
+  "up_listen": ":30000",
+  "down_listen": ":30001",
+  "backend": "127.0.0.1:5203",
+  "max_sessions": 256,
+  "session_timeout_s": 60,
+  "relay_down_bytes": 256,
+  "fec_data": 10,
+  "fec_parity": 3,
+  "fec_flush_ms": 10
+}
