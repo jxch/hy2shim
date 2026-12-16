@@ -52,10 +52,11 @@ var (
 
 // FecCfg 单方向 FEC 配置；两端必须一致
 type FecCfg struct {
-	Data    int `json:"data"`     // k，1..64，默认 10
-	Parity  int `json:"parity"`   // m，0=关闭，最大 64
-	FlushMs int `json:"flush_ms"` // 发送端：组未满最多等多久发校验片，默认 5
-	HoldMs  int `json:"hold_ms"`  // 接收端：重排等待上限，默认 30，-1=不重排
+	Data       int `json:"data"`        // k，1..64，默认 10
+	Parity     int `json:"parity"`      // m，0=关闭，最大 64
+	TailParity int `json:"tail_parity"` // 新增：未满组至少发几个校验片
+	FlushMs    int `json:"flush_ms"`    // 发送端：组未满最多等多久发校验片，默认 5
+	HoldMs     int `json:"hold_ms"`     // 接收端：重排等待上限，默认 30，-1=不重排
 }
 
 func (f *FecCfg) on() bool { return f.Parity > 0 }
@@ -239,6 +240,7 @@ type fecEnc struct {
 	seq, start uint32
 	dpkt, ppkt []byte
 	parPkts    atomic.Uint64
+	tail       int
 }
 
 func newFecEnc(f *FecCfg, prefix []byte, send func([]byte)) (*fecEnc, error) {
@@ -251,7 +253,8 @@ func newFecEnc(f *FecCfg, prefix []byte, send func([]byte)) (*fecEnc, error) {
 		flushIv: time.Duration(f.FlushMs) * time.Millisecond,
 		shards:  make([][]byte, k+m), view: make([][]byte, k+m), lens: make([]int, k),
 		dpkt: make([]byte, len(prefix)+fecOver+bufSize),
-		ppkt: make([]byte, len(prefix)+fecOver+bufSize)}
+		ppkt: make([]byte, len(prefix)+fecOver+bufSize),
+		tail: f.TailParity}
 	copy(e.dpkt, prefix)
 	copy(e.ppkt, prefix)
 	for i := range e.shards {
@@ -334,7 +337,13 @@ func (e *fecEnc) flushLocked() {
 		e.view[e.k+j] = e.shards[e.k+j][:size]
 	}
 	if err := e.rs.Encode(e.view); err == nil {
-		cnt := (e.m*e.n + e.k - 1) / e.k // 未满组按比例少发
+		cnt := (e.m*e.n + e.k - 1) / e.k // 原逻辑：按比例
+		if e.n < e.k && cnt < e.tail {   // 新增：没凑满的组，至少 tail 个
+			cnt = e.tail
+		}
+		if cnt > e.m { // 新增：不能超过 parity 总数
+			cnt = e.m
+		}
 		h := e.ppkt[e.pl:]
 		for j := 0; j < cnt; j++ {
 			binary.BigEndian.PutUint32(h[0:4], e.start)
@@ -385,6 +394,7 @@ type fecDec struct {
 	closed    bool
 	recovered atomic.Uint64
 	skipped   atomic.Uint64
+	rx        atomic.Uint64
 }
 
 func newFecDec(f *FecCfg, out func([]byte)) (*fecDec, error) {
@@ -410,6 +420,7 @@ func (d *fecDec) input(p []byte) {
 	if len(p) < fecOver {
 		return
 	}
+	d.rx.Add(1)
 	x := binary.BigEndian.Uint32(p[0:4])
 	idx, n := int(p[4]), int(p[5])
 	d.mu.Lock()
@@ -1021,9 +1032,9 @@ func (c *client) janitor() {
 				if s.downDec != nil {
 					rec, lost = s.downDec.recovered.Load(), s.downDec.skipped.Load()
 				}
-				log.Printf("session %x: up=%d up_par=%d down=%d down_rec=%d down_lost=%d hops=%d rtt=%v",
+				log.Printf("session %x: up=%d up_par=%d down=%d down_rec=%d down_lost=%d hops=%d rtt=%v down_rx=%d",
 					s.sid, s.upPkts.Load(), upPar, s.downPkts.Load(), rec, lost,
-					s.hops.Load(), time.Duration(s.rtt.Load()))
+					s.hops.Load(), time.Duration(s.rtt.Load()), s.downDec.rx.Load())
 			}
 		}
 		c.mu.Unlock()

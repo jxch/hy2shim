@@ -15,11 +15,6 @@ contents:
     file_info:
       mode: 0755
   - src: "./configs/client.example.json"
-    dst: "/etc/hy2shim/config.json"
-    type: "config|noreplace"
-    file_info:
-      mode: 0644
-  - src: "./configs/client.example.json"
     dst: "/etc/hy2shim/client.json"
     type: "config|noreplace"
     file_info:
