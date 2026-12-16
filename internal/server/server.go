@@ -21,7 +21,8 @@ const (
 	pathRelay  int32 = 0
 	pathDirect int32 = 1
 
-	pathDebounce = time.Second // 换路后这么久内不认回切，挡住旧路径的迟到包
+	pathDebounce = time.Second            // 换路后这么久内不认回切，挡住旧路径的迟到包
+	relayQuiet   = 300 * time.Millisecond // 中转静默这么久后，直连包才算"上行切到直连"
 )
 
 func pathName(p int32) string {
@@ -45,6 +46,7 @@ type session struct {
 	pathAt     atomic.Int64
 	downEnc    *fec.Encoder
 	upDec      *fec.Decoder
+	lastRelay  atomic.Int64
 }
 
 func (ss *session) close() {
@@ -68,12 +70,11 @@ func (ss *session) fromPeer(a netip.AddrPort) bool {
 	return false
 }
 
-// notePath 记录上行实际走的路径；换路时重置上行丢包统计
-func (ss *session) notePath(p int32) {
+// notePath 记录上行路径；换路时重置上行丢包统计
+func (ss *session) notePath(p int32, now int64) {
 	if ss.upPath.Load() == p {
 		return
 	}
-	now := time.Now().UnixNano()
 	last := ss.pathAt.Load()
 	if last != 0 && now-last < int64(pathDebounce) {
 		return
@@ -303,8 +304,16 @@ func (s *server) upLoop() {
 	}
 }
 
+// upInput 混合上行（中转满载 + 溢出直连）时中转一直有包，算作 relay，不重置统计；
+// 只有中转静默 relayQuiet 后仍有直连包，才认定客户端切到了纯直连
 func (s *server) upInput(ss *session, p []byte, path int32) {
-	ss.notePath(path)
+	now := time.Now().UnixNano()
+	if path == pathRelay {
+		ss.lastRelay.Store(now)
+		ss.notePath(pathRelay, now)
+	} else if now-ss.lastRelay.Load() > int64(relayQuiet) {
+		ss.notePath(pathDirect, now)
+	}
 	ss.upPkts.Add(1)
 	if ss.upDec != nil {
 		ss.upDec.Input(p)

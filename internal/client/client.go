@@ -32,6 +32,7 @@ type client struct {
 	downPorts netutil.PortRange
 	mu        sync.Mutex
 	sessions  map[string]*session
+	bucket    *bucket // nil = 中转不限速
 }
 
 func Run(cfg *config.Config) error {
@@ -59,6 +60,11 @@ func Run(cfg *config.Config) error {
 		return err
 	}
 	netutil.Tune(c.ln)
+	if rl := cfg.RelayLimit; rl.Enable {
+		c.bucket = newBucket(rl.RateKBps*1024, rl.BurstKB*1024)
+		log.Printf("client: relay limit %d KB/s burst %d KB, overflow -> direct, align=%v",
+			rl.RateKBps, rl.BurstKB, rl.Align)
+	}
 	log.Printf("client: listen=%s up=%s:%d-%d down=%s:%d-%d hop=%ds fec_up=%v fec_down=%v direct_up=%v",
 		cfg.Listen, c.upIP, c.upPorts.Lo, c.upPorts.Hi, c.downIP, c.downPorts.Lo, c.downPorts.Hi,
 		cfg.HopIntervalS, cfg.FecUp, cfg.FecDown, cfg.DirectUp.Enable)
@@ -115,11 +121,7 @@ func (c *client) get(src *net.UDPAddr) *session {
 	}
 	var err error
 	if c.cfg.FecUp.On() {
-		s.upEnc, err = fec.NewEncoder(&c.cfg.FecUp, s.sid[:], func(b []byte) {
-			if u := s.upConn(); u != nil {
-				_, _ = u.Write(b)
-			}
-		})
+		s.upEnc, err = fec.NewEncoder(&c.cfg.FecUp, s.sid[:], func(b []byte) { c.sendWire(s, b) })
 		if err != nil {
 			log.Printf("fec up: %v", err)
 			return nil
@@ -138,6 +140,10 @@ func (c *client) get(src *net.UDPAddr) *session {
 	}
 	if c.cfg.DirectUp.Enable {
 		s.mon = newPathMon(&c.cfg.DirectUp)
+	}
+	if c.cfg.RelayLimit.Enable && c.cfg.RelayLimit.Align {
+		s.dly = newDelayer()
+		go s.dly.run(func() *net.UDPConn { return s.down.Load() })
 	}
 	up, err := c.dialUp()
 	if err != nil {
@@ -233,6 +239,9 @@ func (c *client) probeLoop(s *session) {
 		}
 		if p, why, ok := s.mon.eval(time.Now().UnixNano()); ok {
 			c.setPath(s, p, why)
+		}
+		if s.dly != nil {
+			c.updateAlign(s)
 		}
 	}
 }
@@ -407,9 +416,45 @@ func (c *client) writeUp(s *session, p []byte) {
 		s.upEnc.Write(p[proto.SidLen:])
 		return
 	}
-	if u := s.upConn(); u != nil {
-		_, _ = u.Write(p)
+	c.sendWire(s, p)
+}
+
+// sendWire 所有上行线上包（数据/校验片）的唯一出口：
+// 直连模式 → 直连；否则先走中转，中转令牌不够 → 溢出到直连
+func (c *client) sendWire(s *session, b []byte) {
+	s.wirePkts.Add(1)
+	d := s.down.Load()
+	if s.direct.Load() && d != nil {
+		_, _ = d.Write(b)
+		return
 	}
+	if c.bucket == nil || d == nil ||
+		c.bucket.take(len(b)+c.cfg.RelayLimit.WireOverhead, time.Now().UnixNano()) {
+		if u := s.up.Load(); u != nil {
+			_, _ = u.Write(b)
+		}
+		return
+	}
+	s.ovfPkts.Add(1)
+	if s.dly != nil {
+		if dl := time.Duration(s.alignNs.Load()); dl > 0 && s.dly.push(b, dl) {
+			return
+		}
+	}
+	_, _ = d.Write(b)
+}
+
+// updateAlign 溢出包延后 = 中转比直连慢的部分（限幅；直连更慢时不延后）
+func (c *client) updateAlign(s *session) {
+	lim := time.Duration(c.cfg.RelayLimit.AlignMaxMs) * time.Millisecond
+	lead, ok := s.mon.lead()
+	switch {
+	case !ok || lead < 2*time.Millisecond:
+		lead = 0
+	case lead > lim:
+		lead = lim
+	}
+	s.alignNs.Store(int64(lead))
 }
 
 func (c *client) markReady(s *session) {

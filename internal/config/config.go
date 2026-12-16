@@ -83,16 +83,17 @@ type Config struct {
 	Mode string `json:"mode"`
 	PSK  string `json:"psk"`
 	// client
-	Listen          string   `json:"listen"`
-	UpRelay         string   `json:"up_relay"`
-	UpPorts         string   `json:"up_ports"`
-	DownPeer        string   `json:"down_peer"`
-	DownPorts       string   `json:"down_ports"`
-	HopIntervalS    int      `json:"hop_interval_s"`
-	PunchIntervalMs int      `json:"punch_interval_ms"`
-	IdleTimeoutS    int      `json:"idle_timeout_s"`
-	DeadTimeoutS    int      `json:"dead_timeout_s"`
-	DirectUp        DirectUp `json:"direct_up"`
+	Listen          string     `json:"listen"`
+	UpRelay         string     `json:"up_relay"`
+	UpPorts         string     `json:"up_ports"`
+	DownPeer        string     `json:"down_peer"`
+	DownPorts       string     `json:"down_ports"`
+	HopIntervalS    int        `json:"hop_interval_s"`
+	PunchIntervalMs int        `json:"punch_interval_ms"`
+	IdleTimeoutS    int        `json:"idle_timeout_s"`
+	DeadTimeoutS    int        `json:"dead_timeout_s"`
+	DirectUp        DirectUp   `json:"direct_up"`
+	RelayLimit      RelayLimit `json:"relay_limit"`
 	// server
 	UpListen        string `json:"up_listen"`
 	DownListen      string `json:"down_listen"`
@@ -127,6 +128,7 @@ func (c *Config) setDefaults() {
 	c.FecUp.setDefaults()
 	c.FecDown.setDefaults()
 	c.DirectUp.setDefaults()
+	c.RelayLimit.setDefaults()
 }
 
 // Load 读取、补默认值并校验配置
@@ -153,6 +155,9 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	if err := c.DirectUp.check(); err != nil {
+		return nil, err
+	}
+	if err := c.RelayLimit.check(&c.DirectUp); err != nil {
 		return nil, err
 	}
 	return &c, nil
@@ -208,6 +213,56 @@ func (d *DirectUp) check() error {
 	}
 	if d.LossSlack < 0 || d.LossSlack > 0.5 || d.MarginMs < 0 || d.UpHoldS < 0 {
 		return errors.New("direct_up: bad loss_slack/margin_ms/up_hold_s")
+	}
+	return nil
+}
+
+// RelayLimit 客户端：中转上行限速；超出部分从直连（下行通道）发出，与中转共用一条 FEC 流
+type RelayLimit struct {
+	Enable       bool `json:"enable"`
+	RateKBps     int  `json:"rate_kBps"`     // 中转可用上行 KB/s（1KB=1024B，含 FEC 和包头），默认 300
+	BurstKB      int  `json:"burst_kB"`      // 令牌桶容量，默认 32
+	WireOverhead int  `json:"wire_overhead"` // 每包额外计入的 IP+UDP 头：IPv4=28，IPv6=48，默认 28
+	Align        bool `json:"align"`         // 溢出包按两路时延差延后发送，减少乱序（需 direct_up）
+	AlignMaxMs   int  `json:"align_max_ms"`  // 最多延后多少，默认 150
+}
+
+func (r *RelayLimit) setDefaults() {
+	if !r.Enable {
+		return
+	}
+	if r.RateKBps == 0 {
+		r.RateKBps = 300
+	}
+	if r.BurstKB == 0 {
+		r.BurstKB = 32
+	}
+	if r.WireOverhead == 0 {
+		r.WireOverhead = 28
+	}
+	if r.AlignMaxMs == 0 {
+		r.AlignMaxMs = 150
+	}
+}
+
+func (r *RelayLimit) check(du *DirectUp) error {
+	if !r.Enable {
+		return nil
+	}
+	if r.RateKBps < 8 || r.RateKBps > 1<<20 {
+		return errors.New("relay_limit: rate_kBps must be 8..1048576")
+	}
+	if r.BurstKB < 4 || r.BurstKB > 4096 {
+		return errors.New("relay_limit: burst_kB must be 4..4096")
+	}
+	if r.WireOverhead < 0 || r.WireOverhead > 128 {
+		return errors.New("relay_limit: wire_overhead must be 0..128")
+	}
+	if r.AlignMaxMs < 0 || r.AlignMaxMs > 1000 {
+		return errors.New("relay_limit: align_max_ms must be 0..1000")
+	}
+	if r.Align && !du.Enable {
+		return errors.New("relay_limit: align needs direct_up.enable (uses its probes)")
 	}
 	return nil
 }

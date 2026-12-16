@@ -9,7 +9,7 @@ import (
 	"hy2shim/internal/proto"
 )
 
-const fbMute = 600 * time.Millisecond // 换路后忽略反馈多久（在途的还是旧路径统计）
+const fbMute = time.Second // 换路后忽略反馈多久（服务端识别切直连要等中转静默 300ms）
 
 type pathState struct{ pu, extra float64 }
 

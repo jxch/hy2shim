@@ -201,3 +201,14 @@ func (m *pathMon) info() string {
 	return fmt.Sprintf("up_path=%s direct=%v relay=%v switches=%d",
 		m.cur, m.last[pathDirect], m.last[pathRelay], m.switches)
 }
+
+// lead 中转上行比直连上行慢多少（两种探测回程相同，RTT 差即单程差）
+func (m *pathMon) lead() (time.Duration, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, d := m.last[pathRelay], m.last[pathDirect]
+	if r.acked < minProbes/2 || d.acked < minProbes/2 {
+		return 0, false
+	}
+	return r.rtt - d.rtt, true
+}

@@ -35,7 +35,11 @@ type session struct {
 	hops     atomic.Uint64
 	upEnc    *fec.Encoder
 	downDec  *fec.Decoder
-	mon      *pathMon // nil = 未开启 direct_up
+	mon      *pathMon     // nil = 未开启 direct_up
+	dly      *delayer     // nil = 未开启 align
+	alignNs  atomic.Int64 // 溢出包当前延后多久
+	ovfPkts  atomic.Uint64
+	wirePkts atomic.Uint64
 }
 
 func (s *session) nextTs() uint64 {
@@ -50,14 +54,14 @@ func (s *session) nextTs() uint64 {
 }
 
 // upConn 上行数据用的 socket：直连时走 down socket（与下行同一五元组），否则走中转
-func (s *session) upConn() *net.UDPConn {
-	if s.direct.Load() {
-		if d := s.down.Load(); d != nil {
-			return d
-		}
-	}
-	return s.up.Load()
-}
+//func (s *session) upConn() *net.UDPConn {
+//	if s.direct.Load() {
+//		if d := s.down.Load(); d != nil {
+//			return d
+//		}
+//	}
+//	return s.up.Load()
+//}
 
 // close 调用方需持有 client.mu
 func (s *session) close() {
@@ -72,6 +76,9 @@ func (s *session) close() {
 	}
 	if s.downDec != nil {
 		s.downDec.Close()
+	}
+	if s.dly != nil {
+		s.dly.close()
 	}
 }
 
@@ -95,6 +102,14 @@ func (s *session) logStats() {
 		if info := s.upEnc.AdaptInfo(); info != "" {
 			fmt.Fprintf(&b, " up_fec=%s", info)
 		}
+	}
+	if ovf := s.ovfPkts.Load(); ovf > 0 || s.dly != nil {
+		w := s.wirePkts.Load()
+		pct := 0.0
+		if w > 0 {
+			pct = float64(ovf) * 100 / float64(w)
+		}
+		fmt.Fprintf(&b, " up_ovf=%d(%.1f%%) align=%v", ovf, pct, time.Duration(s.alignNs.Load()))
 	}
 	if s.mon != nil {
 		b.WriteString(" " + s.mon.info())

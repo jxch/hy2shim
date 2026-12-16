@@ -33,6 +33,9 @@ func TestPathMon(t *testing.T) {
 	if m.cur != pathDirect {
 		t.Fatal("direct much faster should switch to direct")
 	}
+	if l, ok := m.lead(); !ok || l != 50*time.Millisecond {
+		t.Fatalf("lead=%v ok=%v, want 50ms", l, ok)
+	}
 	run(5, 0, 80*time.Millisecond, false)
 	if m.cur != pathRelay {
 		t.Fatal("direct timeout should fall back to relay")
